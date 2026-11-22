@@ -1,0 +1,14 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Large media & temporary outputs (do not commit videos/audio)
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.mp3
+*.tmp
+__pycache__/
