@@ -30,4 +30,6 @@ LLM/
 
 ### 4. 算子与内核 (`operators/`)
 
-*持续更新中（FlashAttention、Chunkwise Linear Attention、Triton / CUDA 融合内核等）。*
+| 文档 | 核心主题 | 状态 |
+| --- | --- | --- |
+| [MegaKDA（910C / Arch22）接入 `flashserve` 算子库与 `hyper-multicore` 详细实施计划](./operators/kda/megakda_flashserve_integration_plan.md) | 910C (`arch22`) KDA 前反向与 CP 全链路复用 `flashserve v26.11.0-release`、`TASK_AICORE_MIX` 1:2 物理绑定与硬件 Flag 隔离、Head-Group 三轨重叠编排、收益量化评估与 5 阶段实施计划 | 已完成 |
