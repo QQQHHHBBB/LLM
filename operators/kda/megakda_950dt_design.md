@@ -99,9 +99,24 @@ flowchart LR
         DW["OutProj dW & QKVg Proj dW<br/>纯 AIC 挂入 secondary 候选窗口"]
     end
 
-    F6 -. "AIC 跑 FwdFinalize/OutProj<br/>AIV 并发跑 Norm/MxQuant/Conv" .-> F7
+    F6 -. "AIC 执行 FwdFinalize/OutProj<br/>AIV 并发执行 Norm/MxQuant/Conv" .-> F7
     DW -. "AIC 主窗口等待 AIV/CP 时<br/>自动调度执行 dW" .-> B7
 ```
+
+### 2.3 整层各模块与 HyperMulticore（HP）优势利用矩阵
+
+在 950DT（`arch35`）整层 KDA 中，将各子模块按“HP 增量收益来源”与“上游算子本体能力”进行精确边界划分：
+
+| 整层模块 / 阶段 | 可利用的 HP 核心机制 | 收益类型与作用方式 | 收益归属判定 |
+| :--- | :--- | :--- | :---: |
+| **`GatedRMSNorm + DynamicMxQuant` 与 `OutProj / QKVg Proj`（MXFP8）** | Token-Block 切分 + GM 原子事件核内接力 | 复用 `MegaMoE MXFP8` 切片流水：AIV 完成当前块量化与 scale 生成后立即触发 AIC `QuantBMM` 消费，提升 L2 Cache 命中率并消除整张量化激活的 HBM 往返 | **HP 950DT 核心增量收益** |
+| **反向权重梯度 `OutProj dW`、`QKVg Proj dW`（MXFP8）** | `ReadyWindow` 的 `secondary` 候选窗口 | 利用 `dW` 与激活梯度主链路无阻塞依赖的特性，在 AIC 等待 `GatedRMSNormGrad`、`Conv1dGrad`、`Reduce` 或 CP 通信期间自动填充执行，显著提高 Cube 利用率 | **HP 950DT 核心增量收益** |
+| **整层布局衔接与任务发射（`Proj ↔ Conv ↔ KDA ↔ Norm`）** | 单持久核内统一 Arena 与 head-major 衔接 | 消除外围 8~10 次大张量 `Transpose`（16K 下减少 6~8 GB HBM 冗余搬运）及 35~40 次独立 launch 气泡，与 `arch35` 内部 `L0C→UB` 直通形成双重带宽压缩 | **HP 核心增量收益** |
+| **CP 跨卡仿射摘要传输（`[He \| M]` / `[E_r \| P_r]`）** | Head-Group 切片 + AIV 单边异步 SHMEM `put_signal` | 替代同步阻塞的 HCCL AllGather；高算力芯片上通信占比更高，按 Head-Group 三轨重叠可掩盖 60%~85% CP 通信延迟 | **HP 核心增量收益（大 CP 决定性优势）** |
+| **`FwdFinalize`（`USE_AIV_INPUT_MOVER=false`）与外围纯 AIV 算子（`Conv1d regbase`、`Norm`、`Reduce`）** | 独立 AIC / AIV 显式队列并发调度 | 纯 AIC 阶段释放全部 AIV 执行前/后置向量算子与 SHMEM 传输，消除单算子串行导致的半卡闲置 | **HP 核心增量收益** |
+| **`dh0 Zero`、`dA_log/d_dt_bias Reduce` 尾部处理** | GM 事件汇聚（`all_event_counters`） | 剥离 `bwd_dhu`（L452）与 `bwd_finalize`（L109）的全核 `SyncAll`，拆分为独立纯 AIV Task 接入 DAG，保证子核并发安全 | **HP 架构使能收益** |
+| **高频迭代调度开销控制** | `RuntimeConfig` 静态构图 NPU 常驻缓存 | 同核数与 Head 拓扑下仅首步构图，后续 step 仅执行张量绑址、事件清零与轻量 tiling 更新 | **HP 运行时开销优势** |
+| **5 个 KDA 核心 MIX 1:2 算子本体**（`arch35` `FwdPrepare`、`FwdH`、`BwdPrepare`、`BwdDhu`、`BwdFinalize`） | `AIMixTaskSpec` 逻辑核切片与 1:2 物理绑定承载 | 算子内部 `L0C→UB`、`regbase` 及内置 Q/K L2Norm 反向由 `flashserve` `arch35` 源码提供；HP 负责将其纳入整层多核编排，但不提升单算子本体算力上限 | **上游算子本体性能（HP 负责复用与编排）** |
 
 ---
 

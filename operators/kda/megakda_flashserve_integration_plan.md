@@ -74,9 +74,23 @@ flowchart LR
         B6 --> B8["Conv1dGrad + QKVgProjGrad<br/>AIV + AIC"]
     end
 
-    F6 -. "黄金重叠：AIC 跑 G0 Finalize<br/>AIV 同时跑 G0 Norm / G1 Conv" .-> F7
-    B7 -. "重叠：AIV 归约参数梯度<br/>AIC 同时跑 QKVgProjGrad" .-> B8
+    F6 -. "AIC 执行 G0 Finalize<br/>AIV 并发执行 G0 Norm / G1 Conv" .-> F7
+    B7 -. "AIV 归约参数梯度<br/>AIC 并发执行 QKVgProjGrad" .-> B8
 ```
+
+### 2.1 整层各模块与 HyperMulticore（HP）优势利用矩阵
+
+在 910C（`arch22`）整层 KDA 中，不同模块对 HP 能力的依赖与收益贡献存在明确分工：
+
+| 整层模块 / 阶段 | 可利用的 HP 核心机制 | 收益类型与作用方式 | 收益归属判定 |
+| :--- | :--- | :--- | :---: |
+| **`QKVg Proj`、`OutProj` 与 `FwdFinalize`（910C 纯 AIC）** | 持久核事件驱动 + 独立 AIC/AIV 队列并发 | 在 AIC 执行矩阵乘与 `FwdFinalize` 期间，AIV 同步执行相邻 Head-Group 的 `CausalConv1d`、`GatedRMSNorm` 及参数归约，消除异构硬件空转 | **HP 核心增量收益** |
+| **反向权重梯度 `dW`（`QKVg/OutProj dW`）** | `ReadyWindow` 的 `secondary` 候选窗口 | `dW` 不阻塞激活梯度主链路，挂入 `secondary` 窗口后，在 AIC 等待 AIV 或 CP 通信期间自动填充执行，提升 Cube 利用率 | **HP 核心增量收益** |
+| **跨阶段布局衔接（`Proj → Conv → KDA → Norm`）** | 单持久核内统一 Arena 与 head-major 约定 | 消除 `flashserve` 独立 ACLNN 接口在 `BSND ↔ BNSD` 间插入的 8~10 次大张量 `Transpose`（16K 下减少 6~8 GB HBM 冗余访存）及 35~40 次 kernel launch 气泡 | **HP 核心增量收益** |
+| **CP 跨卡状态传输（前向 `[He \| M]`、反向 `[E_r \| P_r]`）** | Head-Group 切片 + AIV 发起 SHMEM 单向三角异步 `put_signal` | 替代同步阻塞全卡的 HCCL AllGather；`Group 0` 发出单向多播的同时，AIC/AIV 继续计算 `Group 1..G-1`，掩盖 60%~85% CP 通信延迟 | **HP 核心增量收益（多卡最大贡献）** |
+| **尾部清理与归约（`dh0 Zero`、`dA_log/d_dt_bias Reduce`）** | GM 原子事件计数器（`all_event_counters`） | 剥离上游 `bwd_dhu` 与 `bwd_finalize` 内的全核 `SyncAll`，改由独立纯 AIV Task 与事件接力完成，避免子核并发死锁并消除全片栅栏尾拖 | **HP 架构使能收益** |
+| **高频重复迭代（训练数万步调用）** | `RuntimeConfig` 静态构图常驻 NPU 缓存 + 逐 step 动态绑址 | 仅首次构图并拷贝调度表，后续 step 仅绑定张量指针、清零事件计数器并轻量更新 tiling，实现零 Host 构图开销 | **HP 运行时开销优势** |
+| **5 个 KDA 核心 MIX 1:2 算子本体**（`FwdPrepare`、`FwdH`、`BwdPrepare`、`BwdDhu`、`BwdFinalize`） | `AIMixTaskSpec` 逻辑核化与 1:2 物理绑定承载 | 算子内部 Cube-Vector 乒乓流水与 `<0x2>` 同步由 `flashserve` 源码保证；HP 提供的是**按 Head-Group 切分核组的并发容器**，不改变单算子本体算力上限 | **上游算子本体性能（HP 负责复用与编排）** |
 
 ---
 
