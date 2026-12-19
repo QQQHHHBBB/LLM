@@ -12,66 +12,66 @@
 
 1. **片上 `L0C → UB` 直通通路（`CopyL0CToUB`）**：Cube 算完中间矩阵无需像 910C 那样 `FixPipe → GM → MTE2 → UB` 绕行 HBM，KDA 算子内部 GM 访存大幅削减。
 2. **原生 `regbase` 向量指令与更高算力密度**：`flashserve` 的 `arch35` KDA 核及 `causal_conv1d(_bwd)` 全面采用 `regbase` 指令，且 `chunk_kda_bwd_finalize/arch35` 已原生融合 Q/K L2Norm 反向（比 910C 更省一个外围算子）。
-3. **原生 MXFP8 矩阵引擎（算力暴涨、带宽/通信相对变慢）**：外围 `QKVg Proj`、`OutProj` 及其反向 `dX / dW` 可全面启用 MXFP8（复用 `hyper-multicore` 现有 `arch35` `blaze_bmm` + `mx_quant`）。由此带来的结构性变化是：**单卡算得越快，大张量 `Transpose`、量化访存、launch 气泡和同步 HCCL CP 通信占比反而越刺眼**。
+3. **原生 MXFP8 矩阵引擎（计算访存比进一步提升）**：外围 `QKVg Proj`、`OutProj` 及其反向 `dX / dW` 可全面启用 MXFP8（复用 `hyper-multicore` 现有 `arch35` `blaze_bmm` + `mx_quant`）。随着单卡矩阵计算耗时大幅缩短，大张量 `Transpose`、量化访存、kernel launch 气泡及同步 HCCL CP 通信在整层耗时中的占比显著上升。
 
 ---
 
-### 1.2 950DT 上三套可行方案对比
+### 1.2 950DT 技术方案对比
 
-| 方案 | 技术组合 | 能否进 `hyper-multicore` 单持久核？ | 适用场景与定位 |
+| 方案 | 技术组合 | 兼容 `hyper-multicore` 单持久核 | 适用场景与定位 |
 | :--- | :--- | :---: | :--- |
-| **方案 A（训练主推 / 双代统一）** | **`hyper-multicore` + `flashserve v26.11.0` `arch35` 拆解件套 + HP `arch35` MXFP8 Proj/Quant + SHMEM CP** | **能（与 910C 100% 共享上层框架）** | **大集群长上下文训练（CP=8/16）**、中短序列整层融合，以及需要**同时交付 910C + 950DT** 的统一训练底座 |
-| **方案 B（单卡快启 & 性能标尺）** | **CANN `ops-transformer 9.3.0` 官方 `FlashKDA` + `FlashKDAGrad` + `MaskedCausalConv1d`** | **不能**（见 §1.3 硬冲突分析） | **950DT 单卡 / 小 CP 零维护快速上线**，同时作为方案 A 的官方 SOTA 验收基线 |
-| **方案 C（推理特化）** | Prefill：`flashserve` 950 专属 `chunk_kda_fwd_fused` (`chunk_size=32`)；<br>Decode：`ops-transformer 9.3.0` `kda_input_proj`（MXFP8）+ `recurrent_kda/arch35` | 推理建议直接走融合算子 + ACLGraph | 950DT 线上低延迟推理（Prefill + Decode） |
+| **方案 A（训练主推 / 双代统一）** | **`hyper-multicore` + `flashserve v26.11.0` `arch35` 拆解件套 + HP `arch35` MXFP8 Proj/Quant + SHMEM CP** | **支持（与 910C 共享上层框架）** | **大集群长上下文训练（CP=8/16）**、中短序列整层融合，以及需同时覆盖 910C + 950DT 的统一训练底座 |
+| **方案 B（单卡快启 & 性能基线）** | **CANN `ops-transformer 9.3.0` 官方 `FlashKDA` + `FlashKDAGrad` + `MaskedCausalConv1d`** | **不支持**（见 §1.3 兼容性分析） | **950DT 单卡 / 小 CP 低维护成本快速部署**，同时作为方案 A 的官方 SOTA 性能基线 |
+| **方案 C（推理特化）** | Prefill：`flashserve` 950 专属 `chunk_kda_fwd_fused` (`chunk_size=32`)；<br>Decode：`ops-transformer 9.3.0` `kda_input_proj`（MXFP8）+ `recurrent_kda/arch35` | 推理场景建议采用融合算子 + ACLGraph | 950DT 线上低延迟推理（Prefill + Decode） |
 
 ---
 
-### 1.3 为什么官方 `FlashKDA / FlashKDAGrad` 无法直接融入 `hyper-multicore`？
+### 1.3 官方 `FlashKDA / FlashKDAGrad` 与 `hyper-multicore` 的兼容性约束分析
 
-源码核验 `cann/ops-transformer 9.3.0` 的 `attention/flash_kda/op_dsl/arch35/flash_kda_persistent.py` 与 `attention/flash_kda_grad/op_dsl/flash_kda_grad_persistent.py`，存在 **3 个底层硬冲突**：
+源码核验 `cann/ops-transformer 9.3.0` 的 `attention/flash_kda/op_dsl/arch35/flash_kda_persistent.py` 与 `attention/flash_kda_grad/op_dsl/flash_kda_grad_persistent.py`，确认其与 `hyper-multicore` 单持久核调度存在 **3 项底层约束冲突**：
 
-1. **工具链形态不兼容**：`hyper-multicore` 要求将子算子以 **AscendC C++ `__aicore__ inline` 头文件**形式 `#include` 进同一个 `worker_kernel.cpp`，由 `bisheng` 编进单个 `__global__` 持久核；而 `FlashKDA / FlashKDAGrad` 是基于 **`cannbotdsl`（Python DSL，`cannbotdsl.aot.export` / `@jit`）** 生成独立设备二进制的，无可供 C++ 内联的 `op_kernel/` 源码。
-2. **双 Persistent 调度器互斥**：`FlashKDA / FlashKDAGrad` 内部自带独占全卡的 Persistent 调度器（自解析 `flash_kda_metadata`、独占 `get_block_idx/num` 与 `onchip_rewind` 同步），硬件上无法在 `KernelWorkerBase` 持久核内部再拉起另一个 `__global__` 持久核。
-3. **重叠断层**：若在 PyTorch 层将其夹在中间（`HP_Proj → 退核 → FlashKDA → 进核 → HP_Norm`），既引入多次落盘与同步，又无法按 Head-Group 切开去掩盖 `MXFP8 Proj`、`dW` 和 `CP SHMEM`。
+1. **工具链与代码形态差异**：`hyper-multicore` 要求将子算子以 **AscendC C++ `__aicore__ inline` 头文件**形式 `#include` 进同一个 `worker_kernel.cpp`，由 `bisheng` 编译进单个 `__global__` 持久核；而 `FlashKDA / FlashKDAGrad` 基于 **`cannbotdsl`（Python DSL，`cannbotdsl.aot.export` / `@jit`）** 直接生成独立设备二进制，不提供可供 C++ 内联的 `op_kernel/` 源码。
+2. **Persistent 调度控制权冲突**：`FlashKDA / FlashKDAGrad` 内部自带独占全卡的 Persistent 调度器（独立解析 `flash_kda_metadata`、接管全卡 `get_block_idx/num` 并使用 `onchip_rewind` 同步），硬件上不支持在 `KernelWorkerBase` 持久核内部动态拉起另一个 `__global__` 持久核。
+3. **跨算子与通信重叠受限**：若在 PyTorch 层将其作为外部独立算子串联（`HP_Proj → 退出持久核 → FlashKDA → 重新进核 → HP_Norm`），既引入多次核间落盘与同步开销，又无法按 Head-Group 切分以实现与 `MXFP8 Proj`、`dW` 和 `CP SHMEM` 的核内并发重叠。
 
 ---
 
-### 1.4 客观收益评估（不吹不黑，直面短板）
+### 1.4 整层性能收益评估与边界分析
 
-必须客观区分**两个对手**以及**是否有大 CP 通信瓶颈**：
+评估需分别对照**两类基线**以及**是否存在大 CP 通信瓶颈**：
 
-- **对比对手 1（纯 `flashserve` `arch35` ACLNN 串联 + HCCL）**：同源数学核比拼框架编排，收益全部为净赚。
-- **对比对手 2（官方 `FlashKDA / FlashKDAGrad` + 独立外围层 + HCCL）**：
-  - **方案 A 的真实短板**：`FlashKDA` 单 kernel Persistent 可将部分片上状态驻留不落 HBM；方案 A 采用 `flashserve` 拆解三件套（为支持 Head-Group 切片与 CP 注入），段间需落 GM/L2，**纯 KDA Core 本体预计比 `FlashKDA/Grad` 慢 8%~15%**（折合整层约 `-4% ~ -8%`）。
-  - **方案 A 的翻盘点**：靠 **MXFP8 切片流水 + 反向 `dW` 进 `secondary` 窗口填满 AIV 空泡 + 整层零 `Transpose` + SHMEM 异步 CP 掩盖** 反超。
+- **对照基线 1（纯 `flashserve` `arch35` ACLNN 串联 + HCCL）**：同源数学核对比框架编排效率，收益均为正向净增益。
+- **对照基线 2（官方 `FlashKDA / FlashKDAGrad` + 独立外围层 + HCCL）**：
+  - **核心拆解损耗**：`FlashKDA` 单 kernel Persistent 可将部分片上状态驻留而减少 HBM 写回；方案 A 为支持 Head-Group 切分与 CP 注入，采用 `flashserve` 拆解三件套，段间中间量需落盘 GM/L2，**纯 KDA Core 本体预计较 `FlashKDA/Grad` 存在 8%~15% 性能损耗**（折合整层约 `-4% ~ -8%`）。
+  - **外围与通信补偿**：通过 **MXFP8 切片流水 + 反向 `dW` 调度至 `secondary` 窗口填补 AIV 空泡 + 整层零 `Transpose` + SHMEM 异步 CP 掩盖**，在大 CP 与中短序列场景下可显著反超。
 
-| 950DT 场景（整层前向 + 反向） | 方案 A vs 纯 `flashserve` (ACLNN+HCCL) | 方案 A vs 官方 `FlashKDA/Grad` (ACLNN+HCCL) | 客观决策建议 |
+| 950DT 场景（整层前向 + 反向） | 方案 A vs 纯 `flashserve` (ACLNN+HCCL) | 方案 A vs 官方 `FlashKDA/Grad` (ACLNN+HCCL) | 选型结论 |
 | :--- | :---: | :---: | :--- |
-| **大 CP 训练（核心发力点）**<br>`CP=8 / 16`, 每卡 `4K~16K` | **+25% ~ 45%+** | **+18% ~ 35%** | **强烈推荐方案 A**（950DT 算力越强，HCCL 阻塞越痛，HP 异步掩盖越值钱） |
-| **单卡中短序列**<br>`CP=1, T=2K~4K` | **+20% ~ 32%** | **+12% ~ 20%** | **推荐方案 A**（消 35~40 次 launch 气泡 + 消 `Transpose` + `dW` 掩盖） |
-| **单卡长序列 / 通信已被外部藏光**<br>`CP=1, T≥16K`（或双微批次已藏通信） | **+12% ~ 20%** | **+3% ~ 10%（接近打平）** | **仅跑此场景不建议硬上方案 A**，直接用官方 `FlashKDA/Grad` 性价比最高 |
-| **910C + 950DT 跨代双平台交付** | 一套架构吃两代 | 官方 `FlashKDA` 不支持 910C | **方案 A 工程 ROI 最高** |
+| **大 CP 训练（核心优势场景）**<br>`CP=8 / 16`, 每卡 `4K~16K` | **+25% ~ 45%+** | **+18% ~ 35%** | **优先采用方案 A**（高算力下 HCCL 通信暴露占比扩大，HP 异步掩盖收益显著） |
+| **单卡中短序列**<br>`CP=1, T=2K~4K` | **+20% ~ 32%** | **+12% ~ 20%** | **推荐方案 A**（消除 35~40 次 launch 气泡、冗余 `Transpose` 并实现 `dW` 重叠） |
+| **单卡长序列 / 通信已由上层掩盖**<br>`CP=1, T≥16K`（或微批次双流已掩盖通信） | **+12% ~ 20%** | **+3% ~ 10%（基本持平）** | **单一此场景优先采用官方 `FlashKDA/Grad`**，工程投入产出比更高 |
+| **910C + 950DT 跨代双平台交付** | 统一架构覆盖两代芯片 | 官方 `FlashKDA` 不支持 910C | **方案 A 综合维护成本最优** |
 
 ---
 
-## 2. 方案 A 核心架构：如何把 HP 优势在 950DT 上吃满？
+## 2. 方案 A 核心架构与 950DT 专属重叠机制
 
-方案 A 在软件分层（前端 `MegaKda` / 后端 Graph / 共享 Arena & SHMEM / 设备 `KernelWorkerBase`）和依赖管理上与 **`MegaMoE (arch35 MXFP8)` 100% 对齐**，在 950DT 上重点打好 **4 张 HP 专属王牌**：
+方案 A 在软件分层（前端 `MegaKda` / 后端 Graph / 共享 Arena & SHMEM / 设备 `KernelWorkerBase`）和依赖管理上与 **`MegaMoE (arch35 MXFP8)` 完全对齐**，针对 950DT 重点构建 **4 项融合与重叠机制**：
 
-### 2.1 四大 950DT 专属融合与重叠设计
+### 2.1 四项核心优化机制
 
-1. **王牌 ①：「MXFP8 量化 × 投影 BMM」核内切片流水**
-   - 直接复用 `hyper-multicore` 已为 `arch35` 打好补丁的 `mx_quant_logical_workers.patch` 与 `blaze_bmm_logical_workers.patch`。
-   - 按 Token-Block / Head-Group 切分：AIV 完成第 $k$ 块 `GatedRMSNorm + DynamicMxQuant` 产出低精度激活和 scale 后立刻触发 GM Event，AIC 紧接着启动 `QuantBMM (OutProj)` 消费（高概率热命中 L2 Cache），同时 AIV 继续量化第 $k+1$ 块，省去整张量化激活的 HBM 往返。
-2. **王牌 ②：反向权重梯度 `dW` 投入 `ReadyWindow` `secondary` 候选窗口**
-   - KDA 反向包含大量纯 AIV 算子（`GatedRMSNormGrad`、`CausalConv1dGrad (regbase)`、`dh0 Zero`、`dA_log/d_dt_bias Reduce`）以及 CP 等待窗口。
-   - `OutProj` 和 `QKVg Proj` 的权重梯度 **`dW`（纯 AIC MXFP8 BMM）** 不阻塞反向激活梯度主链路。完全复刻 `MegaMoE` 的做法，把 `dW` 挂入 `worker_ready_queue.h` 的 **`secondary` 候选窗口**——每当 AIC 主窗口等待 AIV 或 CP 通信时，调度器自动把 AIC 切去算 `dW`，把 Cube 空泡压到极致。
-3. **王牌 ③：内有 `L0C→UB`、外无 `Transpose`，整层 HBM 流量见底**
-   - 独立调用 `flashserve` ACLNN 时，L2 会在 `BSND ↔ BNSD` 间插入 8~10 次大张量 `Transpose`（16K 下白烧 6~8 GB HBM 带宽，抵消了 `L0C→UB` 的收益）。
-   - 进 HP 后，`CausalConv1d (regbase)`、`GatedRMSNorm`、`DynamicMxQuant` 直接按 head-major (`BNSD/NTD`) 对接 `flashserve` `arch35` 核，彻底归零外围 `Transpose`。
-4. **王牌 ④：大 CP 传 `(A, b)` 仿射摘要 + HP SHMEM 单向三角异步掩盖**
-   - 复用 `flashserve` 的 `pre_process_{fwd,bwd}_kernel_merged/arch35` 算本地仿射摘要 `hm = [He | M]` / `dhm = [E_r | P_r]` 与 `merge_fwd_bwd_kernel/arch35` 做本地合并；
-   - **替换中间阻塞全卡的同步 HCCL AllGather**：改由 HP AIV 发起 **SHMEM 单向三角异步 `put_signal`**（仅发给需要的下游卡，Rank 0 只发 $H_{e,0}$ 不发 $M_0$），`Group 0` 发出通信的同时 AIC/AIV 继续算 `Group 1..G-1` 与反向 `dW`，掩盖 **60%~85%** 的 CP 通信耗时。
+1. **「MXFP8 量化 × 投影 BMM」核内切片流水**
+   - 直接复用 `hyper-multicore` 既有的 `arch35` 补丁 `mx_quant_logical_workers.patch` 与 `blaze_bmm_logical_workers.patch`。
+   - 按 Token-Block / Head-Group 切分：AIV 完成第 $k$ 块 `GatedRMSNorm + DynamicMxQuant` 输出低精度激活与 scale 后即刻触发 GM Event，AIC 随即启动 `QuantBMM (OutProj)` 消费（优先命中 L2 Cache），同时 AIV 并行量化第 $k+1$ 块，避免整张量化激活的 HBM 往返。
+2. **反向权重梯度 `dW` 调度至 `ReadyWindow` `secondary` 候选窗口**
+   - KDA 反向包含较多纯 AIV 阶段（`GatedRMSNormGrad`、`CausalConv1dGrad (regbase)`、`dh0 Zero`、`dA_log/d_dt_bias Reduce`）以及 CP 等待窗口。
+   - `OutProj` 与 `QKVg Proj` 的权重梯度 **`dW`（纯 AIC MXFP8 BMM）** 不阻塞反向激活梯度主链路。沿用 `MegaMoE` 调度模式，将 `dW` 挂入 `worker_ready_queue.h` 的 **`secondary` 候选窗口**——当 AIC 主窗口等待 AIV 或 CP 通信时，调度器自动调度 AIC 执行 `dW`，有效消除 Cube 空泡。
+3. **核内 `L0C→UB` 直通与外围零 `Transpose` 衔接**
+   - 独立调用 `flashserve` ACLNN 时，L2 层在 `BSND ↔ BNSD` 间插入 8~10 次大张量 `Transpose`（16K 序列下带来 6~8 GB 额外 HBM 访存，抵消部分 `L0C→UB` 收益）。
+   - 接入 HP 后，`CausalConv1d (regbase)`、`GatedRMSNorm`、`DynamicMxQuant` 直接以 head-major (`BNSD/NTD`) 衔接 `flashserve` `arch35` 核，彻底消除外围 `Transpose`。
+4. **大 CP 仿射摘要 `(A, b)` 与 HP SHMEM 单向三角异步掩盖**
+   - 复用 `flashserve` 的 `pre_process_{fwd,bwd}_kernel_merged/arch35` 计算本地仿射摘要 `hm = [He | M]` / `dhm = [E_r | P_r]`，并复用 `merge_fwd_bwd_kernel/arch35` 执行本地合并；
+   - **以 HP SHMEM 替代同步 HCCL AllGather**：由 HP AIV 发起 **SHMEM 单向三角异步 `put_signal`**（仅发送至需要该摘要的下游 rank，Rank 0 仅发送 $H_{e,0}$ 而不发送 $M_0$），`Group 0` 发起通信的同时 AIC/AIV 继续计算 `Group 1..G-1` 与反向 `dW`，可掩盖 **60%~85%** 的 CP 通信耗时。
 
 ### 2.2 全链路四轨重叠架构图
 
@@ -100,7 +100,7 @@ flowchart LR
     end
 
     F6 -. "AIC 跑 FwdFinalize/OutProj<br/>AIV 并发跑 Norm/MxQuant/Conv" .-> F7
-    DW -. "AIC 主窗口等 AIV/CP 时<br/>自动见缝插针算 dW" .-> B7
+    DW -. "AIC 主窗口等待 AIV/CP 时<br/>自动调度执行 dW" .-> B7
 ```
 
 ---
@@ -138,7 +138,7 @@ flowchart LR
 | **A2** | **`chunk_fwd_h`** (`USE_GK=1`)<br>`gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch35/chunk_fwd_h_{cube,vec}.h` | MIX 1:2 | Cube **L35-36**、Vec **L342-343** 逻辑核化；workspace 切 Arena | **0 处** | L0C→UB 直通 |
 | **A3** | **`chunk_kda_fwd_finalize`**<br>`kda/chunk_kda_fwd_finalize/op_kernel/{chunk_kda_fwd_finalize_cube.h, arch35/chunk_kda_fwd_finalize_vec.h}` | **纯 AIC 或 MIX** | 逻辑核化；支持通过模板参数 `USE_AIV_INPUT_MOVER` 切换纯 AIC（释放 AIV 掩盖 Norm）或 MIX | **0 处** | A/B 实测选优 |
 | **A4** | **`chunk_kda_bwd_prepare`**<br>`kda/chunk_kda_bwd_prepare/op_kernel/arch35/chunk_kda_bwd_prepare_{cube,vector}.h` | MIX 1:2 | Cube **L60-61**、Vec **L141-142** 逻辑核化；workspace 切 Arena | **0 处** | `CopyL0CToUB` 直通 |
-| **A5** | **`chunk_gated_delta_rule_bwd_dhu`** (`USE_GK=1`)<br>`gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_{cube,vector}.h` | MIX 1:2 | ① Cube **L126-127**、Vec **L455-456** 逻辑核化；<br>② **剥离 Vec L428-453 的 `dh0` 清零与 `SyncAll<true>()`（L452）** | **1 处（L452 必拆）**：改前置纯 AIV Zero Task | 顺手回移植变长空序列修复 |
+| **A5** | **`chunk_gated_delta_rule_bwd_dhu`** (`USE_GK=1`)<br>`gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/arch35/chunk_gated_delta_rule_bwd_dhu_{cube,vector}.h` | MIX 1:2 | ① Cube **L126-127**、Vec **L455-456** 逻辑核化；<br>② **剥离 Vec L428-453 的 `dh0` 清零与 `SyncAll<true>()`（L452）** | **1 处（L452 必拆）**：改前置纯 AIV Zero Task | 同步回移植变长空序列修复 |
 | **A6** | **`chunk_kda_bwd_finalize`**<br>`kda/chunk_kda_bwd_finalize/op_kernel/{chunk_kda_bwd_finalize.cpp, arch35/chunk_kda_bwd_finalize_{cube,vector}.h}` | MIX 1:2 | ① Cube **L60-61**、Vec **L1120-1121** 逻辑核化；<br>② **剥离外壳 `chunk_kda_bwd_finalize.cpp:L109` 的 `SyncAll<true>()`** 及尾部参数梯度归约 | **1 处（外壳 L109 必拆）**：改后继纯 AIV Reduce Task | **已原生融 Q/K L2Norm 反向** |
 | **A7** | **`causal_conv1d` & `causal_conv1d_bwd`**<br>`gdn/gdn_preprocess/causal_conv1d*/op_kernel/arch35/causal_conv1d*_regbase.h` | **纯 AIV** | 入口逻辑核化（`regbase` 内部无 `GetBlockIdx` 与 `SyncAll`） | **0 处** | 纯 AIV，直接填 Proj 空隙 |
 | **A8** *(可选)* | **`chunk_kda_bwd_recompute`** & **`cp/pre_process_{fwd,bwd}_kernel_merged`** (`arch35/`) | MIX 1:2 | 同款逻辑核化，按需开启省显存重算与 CP 摘要 | 按需核验 | CP 摘要后接 HP SHMEM |
@@ -154,7 +154,7 @@ flowchart LR
 
 ## 5. 分阶段实施计划与验收门禁（约 3~4 周）
 
-### Milestone 0：950DT 双基线摸底与 ROI 门禁（2 天，决定是否继续投入）
+### Milestone 0：950DT 双基线评估与立项门禁（2 天）
 - **任务**：在 950DT 实机分别裸跑 ① `flashserve v26.11.0-release` 拆解三件套；② CANN 9.3.0 官方 `FlashKDA + FlashKDAGrad`（`B=1, T=4K/16K, H=32/96, K=V=128, C=64, BF16`），用 `msopprof` 量化核心单算子差距与整层 `Transpose` / MXFP8 / HCCL 占比。
 - **决策 Gate**：确认 `flashserve` 拆解版与官方 `FlashKDA/Grad` 核心差距在 **15% 以内**（且目标业务含大 CP 或双代交付需求），正式放行 M1。
 

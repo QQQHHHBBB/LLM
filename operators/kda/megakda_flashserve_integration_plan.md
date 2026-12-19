@@ -8,7 +8,7 @@
 
 ## 1. 架构决策与总体路线
 
-### 1.1 为什么“前反向统一复用 `flashserve` 拆解版”优于“混搭 `ops-transformer` 前向”？
+### 1.1 前反向统一采用 `flashserve` 拆解版与混搭 `ops-transformer` 的架构对比
 
 | 决策维度 | 混搭 `ops-transformer` 前向 + `flashserve` 反向 | **统一采用 `flashserve` 拆解版前反向（推荐）** |
 | :--- | :--- | :--- |
@@ -23,12 +23,12 @@
 > 2. Gate 语义：`safe_gate = True`，`use_gate_in_kernel = True`，`use_exp2 = True`，`lower_bound ∈ [-5, 0)`，`state_v_first = False`（状态末两维 `[K, V]`）。  
 > 3. 内部计算布局：KDA 核心阶段统一保持 **head-major（`BNSD` / `NTD`）**，由 `QKVg Proj` 输出 / `GatedRMSNorm` 输入侧吸收转置，消除 `aclnn` L2 层的额外 `Transpose` kernel 开销。
 
-### 1.2 收益量化评估：Mega 整层相比纯 `flashserve`（ACLNN + HCCL）值不值得做？
+### 1.2 整层性能收益量化评估（相对纯 `flashserve` ACLNN + HCCL）
 
-**核心结论**：**只包纯 KDA Core 几乎无收益（2%~6%），必须在「KDA 整层（Proj/Conv/Norm + 消 Transpose）+ CP SHMEM 异步通信掩盖」粒度上做 Mega，才有决定性收益**（单卡整层 **15%~25%**，多卡 CP 整层 **25%~45%+**）。
+**核心结论**：仅封装纯 KDA Core 收益有限（2%~6%）；在「KDA 整层（Proj/Conv/Norm + 消除 `Transpose`）+ CP SHMEM 异步通信掩盖」粒度下构建 MegaKernel，可获得显著端到端收益（单卡整层 **15%~25%**，多卡 CP 整层 **25%~45%+**）。
 
-- **4 大真实收益来源**：
-  1. **消除大张量 `Transpose` 带宽白烧**：`flashserve` 公开接口接 `BSND/TND`，L2 层对 `q/k/v/g/beta/dO` 等插多次 `l0op::Transpose` 转为内部 `BNSD/NTD`；以 `B=1, T=16K, H=96, D=128, BF16` 计，单张量 402 MB，前反向 8~10 次转置白烧 **6~8 GB HBM 带宽（~4–5 ms）**。Mega 整层内部保持 head-major，可直接归零该开销。
+- **4 项主要收益来源**：
+  1. **消除大张量 `Transpose` 冗余访存**：`flashserve` 公开接口接收 `BSND/TND`，L2 层对 `q/k/v/g/beta/dO` 等多次插入 `l0op::Transpose` 转换为内部 `BNSD/NTD`；以 `B=1, T=16K, H=96, D=128, BF16` 计，单张量 402 MB，前反向 8~10 次转置带来 **6~8 GB 额外 HBM 访存（~4–5 ms）**。Mega 整层内部保持 head-major，可直接消除该开销。
   2. **纯 AIC 与纯 AIV 异构掩盖**：`QKVg Proj`、`OutProj`、`FwdFinalize`（910C 纯 AIC）、`ProjGrad` 跑 Cube 时，AIV 100% 空转；`Conv1d(_bwd)`、`GatedRMSNorm(_bwd)`、`dh0 Zero`、`dA_log/dt_bias Reduce` 跑 Vector 时，AIC 100% 空转。按 Head-Group 重叠编排可掩盖外围 AIV 耗时 **60%~85%**。
   3. **消除 35~40 次独立 Kernel Launch 与 2 次全核 `SyncAll` 气泡**：单层前反向可省下 **0.4~1.0 ms** 调度与同步气泡（短序列/小分片下尤为显著）。
   4. **多卡 CP 异步通信掩盖（最大红利）**：纯 `flashserve` 的 CP 需全卡退出 kernel 后同步调 HCCL AllGather（整卡干等）；HP 改为按 Head-Group 切分 + SHMEM 单边异步 `put_signal`，可把 **60%~85%** 的 CP 通信藏进其余 Head-Group 的计算中。
@@ -104,7 +104,7 @@ flowchart LR
 
 ---
 
-### 3.2 `flashserve` 依赖引入机制（不搬整仓）与精准 Patch 清单
+### 3.2 `flashserve` 依赖引入机制（按需子树导出）与精准 Patch 清单
 
 **依赖策略：坚决不将 `flashserve` 整仓代码拷入 `hyper-multicore`**，完全沿用现有 `hyper_multicore/_build/dependencies.lock.json` + `hyper_multicore/_build/prepare_dependencies.py` + `hyper_multicore/_build/assemble_multicore_source.py#L189-L218` 的 **“锁远端 commit + 构建期 `_export_git_tree` 按子树按需导出 + 隔离目录打 Patch”** 管线：
 
@@ -115,11 +115,11 @@ flowchart LR
 
 | 序号 | 算子 & 目标文件（`fla/ops/ascendc/...`） | 核型 | 精确改动点（基于 `v26.11.0-release` 已定位） | `SyncAll` 处理 | 预计行数 |
 | :---: | :--- | :---: | :--- | :--- | :---: |
-| **P1** | **`chunk_kda_fwd_prepare`**<br>`kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_{cube,vector}.h` | MIX 1:2 | ① Cube L390 (`GetBlockIdx()`)、Vec L671 (`GetBlockIdx()/sub`) 逻辑核化；workspace 切 HP arena；<br>② **顺手回移植**：Vec L36 `CacheMode::CACHE_MODE_DISABLE` 补全 `AscendC::` 前缀，防命名空间冲突 | 无 | ~35 行 |
+| **P1** | **`chunk_kda_fwd_prepare`**<br>`kda/chunk_kda_fwd_prepare/op_kernel/arch22/chunk_kda_fwd_prepare_{cube,vector}.h` | MIX 1:2 | ① Cube L390 (`GetBlockIdx()`)、Vec L671 (`GetBlockIdx()/sub`) 逻辑核化；workspace 切 HP arena；<br>② **兼容性回移植**：Vec L36 `CacheMode::CACHE_MODE_DISABLE` 补全 `AscendC::` 前缀，避免命名空间冲突 | 无 | ~35 行 |
 | **P2** | **`chunk_fwd_h`** (`USE_GK=1`)<br>`gdn/chunk_gdn_fwd/chunk_fwd_h/op_kernel/arch22/chunk_fwd_h_{cube,vec}.h` | MIX 1:2 | Cube L34-35、Vec L26-27 逻辑核化；暴露 `USE_GK=true, USE_EXP2=true, STATE_V_FIRST=false` 模板入口；workspace 切 arena | 无 | ~35 行 |
 | **P3** | **`chunk_kda_fwd_finalize`**<br>`kda/chunk_kda_fwd_finalize/op_kernel/chunk_kda_fwd_finalize_cube.h` | **纯 AIC** | 仅替换 `GetBlockIdx/Num` → `(logical_core, logical_count)`；`arch22` 下 `kUseAivInputMover=false`，零 AIV 依赖 | 无 | ~20 行 |
 | **P4** | **`chunk_kda_bwd_prepare`**<br>`kda/chunk_kda_bwd_prepare/op_kernel/arch22/chunk_kda_bwd_prepare_{cube,vector}.h` | MIX 1:2 | Cube L43、Vec L31-32 逻辑核化；workspace 切 arena | 无 | ~30 行 |
-| **P5** | **`chunk_gated_delta_rule_bwd_dhu`** (`USE_GK=1`)<br>`gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_{cube,vector}.h` | MIX 1:2 | ① Cube L114-115、Vec L169-170 逻辑核化；<br>② **剥离 Vec L142-167 的 `dh0` 清零与 `SyncAll<true>()`（L166）**；<br>③ **顺手回移植**：补 3 行 `v26.12.0` 变长空序列 `CopyEmptySequenceDh0` 修复 | **必拆**：改为 HP 前置纯 AIV Zero Task | ~50 行 |
+| **P5** | **`chunk_gated_delta_rule_bwd_dhu`** (`USE_GK=1`)<br>`gdn/chunk_gdn_bwd/chunk_gated_delta_rule_bwd_dhu/op_kernel/chunk_gated_delta_rule_bwd_dhu_{cube,vector}.h` | MIX 1:2 | ① Cube L114-115、Vec L169-170 逻辑核化；<br>② **剥离 Vec L142-167 的 `dh0` 清零与 `SyncAll<true>()`（L166）**；<br>③ **缺陷回移植**：合并 `v26.12.0` 中 3 行变长空序列 `CopyEmptySequenceDh0` 修复 | **必拆**：改为 HP 前置纯 AIV Zero Task | ~50 行 |
 | **P6** | **`chunk_kda_bwd_finalize`**<br>`kda/chunk_kda_bwd_finalize/op_kernel/arch22/chunk_kda_bwd_finalize.h` | MIX 1:2 | ① L51 / L410 / L412 / L445 逻辑核化；<br>② **剥离 L443 `SyncAll<true>()` 及尾部 `dA_log / d_dt_bias` 归约**，直接导出每核局部部分和 | **必拆**：改为 HP 后继纯 AIV Reduce Task | ~55 行 |
 | **P7** *(可选)* | **`chunk_kda_bwd_recompute`**<br>`kda/chunk_kda_bwd_recompute/op_kernel/chunk_kda_bwd_recompute_{cube,vector}.h` | MIX 1:2 | Cube L80-82、Vec L70 逻辑核化（仅开启 `disable_recompute=false` 省显存模式时需要） | 无 | ~30 行 |
 | **P8** *(CP 可选)* | **`pre_process_{fwd,bwd}_kernel_merged`**<br>`cp/pre_process_{fwd,bwd}_kernel_merged/op_kernel/arch22/*` | MIX 1:2 | 逻辑核化 + 核查/替换 `pre_process_fwd` 中的 `<0x4>` 同步模式 | 需实机确认 `<0x4>` | ~60 行 |
@@ -149,7 +149,7 @@ flowchart LR
 > [!NOTE]
 > **核心执行顺序原则（问题解耦）**：严格遵守 **「先通 `TASK_AICORE_MIX` 框架 + 1 个 MIX（P1）与 1 个纯 AIC（P3）冒烟过 `synccheck` → 再批量导出剩余算子打 Patch」**，把“框架调度 Bug（死锁 / Flag 泄漏）”与“单算子逻辑核化 / 布局 Bug”彻底隔离。
 
-### Milestone 0：基线建立与口径锁死（2 天）
+### Milestone 0：基线建立与规格冻结（2 天）
 - **任务**：
   1. 在 910C 实机独立编译 `flashserve` 稳定版 **`v26.11.0-release`（`b2155d74`）**，跑通单卡 `B=1, T=4K/16K, H=32/96, K=V=128, C=64, BF16` 的 `Fwd(Prepare→FwdH→Finalize)` + `Bwd(Prepare→Dhu→Finalize)` 与变长 `cu_seqlens` 用例。
   2. 用 `msopprof` 采集 6 个独立算子的设备耗时（逐算子拆解）与端到端基线，并保存 Golden 输入输出张量（含前反向全套梯度）。
