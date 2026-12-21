@@ -242,13 +242,12 @@ $$L_{\mathrm{balance}} = \alpha \cdot E \cdot \sum_{i=1}^{E} f_i \cdot P_i$$
 
 11. **步骤 11（`AlltoAll Combine` + `Unpermute 1` + Top-K 加权聚合）**：第二次跨卡通信将 10 条专家计算结果送回 `GPU 0` 后，按三步完成前向闭环：
     - **`Unpermute 1` 恢复 Token 顺序**：将 `[T×K, H]` 排列还原为按原始 Token 分组，使同一 Token 的 $K=2$ 条专家输出相邻存放；
-    - **`scatter_add_` 加权聚合**：以步骤 2 计算并重归一化后的门控权重对每个 Token 的 $K$ 路输出执行加权求和：
-
-      $$
-      y_0 = p_1 y_0^{(1)} + p_4 y_0^{(4)}, \quad y_1 = p_2 y_1^{(2)} + p_7 y_1^{(7)}, \quad y_2 = p_0 y_2^{(0)} + p_3 y_2^{(3)}, \quad y_3 = p_5 y_3^{(5)} + p_6 y_3^{(6)}, \quad y_4 = p_1 y_4^{(1)} + p_7 y_4^{(7)}
-      $$
-
+    - **`scatter_add_` 加权聚合**：以步骤 2 计算并重归一化后的门控权重对每个 Token 的 $K$ 路输出执行加权求和（见下式）；
     - **输出还原**：张量形状由 `[10, H]` 规约为 `[5, H]`（即 `[T, H]`），每条公式对应的专家编号与步骤 2 路由表严格一致，可直接作为工程实现的单元测试校验不变量。
+
+$$
+y_0 = p_1 y_0^{(1)} + p_4 y_0^{(4)}, \quad y_1 = p_2 y_1^{(2)} + p_7 y_1^{(7)}, \quad y_2 = p_0 y_2^{(0)} + p_3 y_2^{(3)}, \quad y_3 = p_5 y_3^{(5)} + p_6 y_3^{(6)}, \quad y_4 = p_1 y_4^{(1)} + p_7 y_4^{(7)}
+$$
 
 ![EP 执行流程步骤 11：Unpermute 1 与 Top-K 加权聚合](./assets/13-步骤11-TopK聚合.png)
 
@@ -266,17 +265,17 @@ $$L_{\mathrm{balance}} = \alpha \cdot E \cdot \sum_{i=1}^{E} f_i \cdot P_i$$
 
 在昇腾 NPU（如 Atlas A2 / 910B 与 Atlas A3 / 910C，`arch22`）中，AI Core 采用 **Cube 核（AIC）与 Vector 核（AIV）物理分离** 的异构微架构，典型物理配比为 **1:2**（例如 910B3 每卡 `20 AIC / 40 AIV`，910B1/910C 单 Die 每卡 `24 AIC / 48 AIV`）：
 
-- **AIC（AI Cube Core，矩阵计算核）**：专精稠密矩阵乘累加（GEMM / MatMul），内置独立 Scalar 控制单元、高吞吐 16×16×16 MAC 矩阵阵列（Cube 单元）、多级片上矩阵缓存（L1、L0A、L0B、L0C 累加器）、片上搬运引擎（MTE1 / MTE2）以及 FixPipe 写出通道（支持 L0C 写出时融合 FP32→BF16 类型转换与量化），典型片上数据流为：
+**AIC（AI Cube Core，矩阵计算核）**：专精稠密矩阵乘累加（GEMM / MatMul），内置独立 Scalar 控制单元、高吞吐 16×16×16 MAC 矩阵阵列（Cube 单元）、多级片上矩阵缓存（L1、L0A、L0B、L0C 累加器）、片上搬运引擎（MTE1 / MTE2）以及 FixPipe 写出通道（支持 L0C 写出时融合 FP32→BF16 类型转换与量化），典型片上数据流为：
 
-  $$
-  \mathrm{GM / L2} \xrightarrow{\mathrm{MTE2}} \mathrm{L1} \xrightarrow{\mathrm{MTE1}} \mathrm{L0A / L0B} \longrightarrow \mathrm{Cube} \longrightarrow \mathrm{L0C} \xrightarrow{\mathrm{FixPipe}} \mathrm{GM / L2}
-  $$
+$$
+\mathrm{GM / L2} \xrightarrow{\mathrm{MTE2}} \mathrm{L1} \xrightarrow{\mathrm{MTE1}} \mathrm{L0A / L0B} \longrightarrow \mathrm{Cube} \longrightarrow \mathrm{L0C} \xrightarrow{\mathrm{FixPipe}} \mathrm{GM / L2}
+$$
 
-- **AIV（AI Vector Core，向量与数据搬运核）**：专精逐元素向量运算（激活函数、归一化、规约、张量重排），内置独立 Scalar 控制单元、Vector 向量处理单元、片上高速统一缓冲区（UB，Unified Buffer）与 MTE2 / MTE3 搬运引擎，同时具备直接发起单边 SHMEM 跨卡通信（`put_mem_signal` / GET 及远端原子信号）的能力，典型数据流为：
+**AIV（AI Vector Core，向量与数据搬运核）**：专精逐元素向量运算（激活函数、归一化、规约、张量重排），内置独立 Scalar 控制单元、Vector 向量处理单元、片上高速统一缓冲区（UB，Unified Buffer）与 MTE2 / MTE3 搬运引擎，同时具备直接发起单边 SHMEM 跨卡通信（`put_mem_signal` / GET 及远端原子信号）的能力，典型数据流为：
 
-  $$
-  \mathrm{GM / L2} \xrightarrow{\mathrm{MTE2}} \mathrm{UB} \longleftrightarrow \mathrm{Vector} \xrightarrow{\mathrm{MTE3 / SHMEM}} \mathrm{GM / L2} \; (\text{或远端对称内存})
-  $$
+$$
+\mathrm{GM / L2} \xrightarrow{\mathrm{MTE2}} \mathrm{UB} \longleftrightarrow \mathrm{Vector} \xrightarrow{\mathrm{MTE3 / SHMEM}} \mathrm{GM / L2} \; (\text{或远端对称内存})
+$$
 
 两类核心拥有**各自独立的 Scalar 控制器、指令发射队列、片上 SRAM（`L1/L0` 与 `UB`）及数据搬运引擎**；在单持久融合核（Persistent Kernel）内，AIC worker 与 AIV worker 常驻并发，通过共享 HBM / L2 Cache 交换中间张量，并通过跨核硬件事件与原子计数完成轻量同步，互不占用对方的计算单元。
 

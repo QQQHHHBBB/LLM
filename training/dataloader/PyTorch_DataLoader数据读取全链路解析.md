@@ -408,10 +408,13 @@ def _process_data(self, data, worker_idx):
     return data
 ```
 
-源码核验需要澄清一个常被忽略的**稳态不变式细节**：
-- 稳态下（采样器未耗尽前）**恒等于 $D$ 的是未交付总批数 `len(self._task_info)`**，即：
-  $$\underbrace{N_{\mathrm{outstanding}}}_{\text{在途未取回（len == 1）}} + \underbrace{N_{\mathrm{buffered}}}_{\text{主进程乱序暂存（len == 2）}} = D$$
-- 当所有批次按序到达（或 `in_order=False`）时，$N_{\text{buffered}} = 0$，`_tasks_outstanding` 稳定维持在 $D$；
+源码核验需要澄清一个常被忽略的**稳态不变式细节**：稳态下（采样器未耗尽前）**恒等于 $D$ 的是未交付总批数 `len(self._task_info)`**，满足：
+
+$$
+\underbrace{N_{\mathrm{outstanding}}}_{\text{在途未取回（len == 1）}} + \underbrace{N_{\mathrm{buffered}}}_{\text{主进程乱序暂存（len == 2）}} = D
+$$
+
+- 当所有批次按序到达（或 `in_order=False`）时，$N_{\mathrm{buffered}} = 0$，`_tasks_outstanding` 稳定维持在 $D$；
 - 当 `in_order=True` 且发生乱序到达时，先到达的后续批次会在 `_next_data` 中使 `_tasks_outstanding` 递减 1 并转存入 `_task_info[idx] = (worker_id, data)`，**此时不会调用 `_process_data` 和 `_try_put_index()`**。因此，在严重队头阻塞期间，其余 $D-1$ 个批次全部完成并积压在 `_task_info` 中，`_tasks_outstanding` 会一路降至 **1**（仅剩慢批次在途），不仅主进程阻塞，**其余 $W-1$ 个空闲 worker 也会因无法获得新任务派发而一并停转**，直至慢批次到达并连续弹出缓存批次时才重新回填。
 
 ### 4.3 交付顺序：`_task_info` 重排缓冲与 `in_order=False`
@@ -468,10 +471,16 @@ $$\text{且启用锁页内存时}\quad T_{\mathrm{pin}} \le T_{\mathrm{step}} \q
 *图 11：数据供给掩盖失效的症状诊断路径与队头阻塞量化示意。排查顺序为先判定并行生产吞吐是否充足，再判定锁页拷贝与 H2D 搬运是否落入计算关键路径。*
 
 关于 `in_order=True` 下的队头阻塞时长量化：设某慢批次 $k$ 耗时 $T_{slow} \gg T_w$，其余批次正常耗时 $T_w$。
-- **稳态情形**：当第 $k$ 批在交付第 $k-D$ 批时被派发，流水线中排在第 $k$ 批之前的待执行步骤共计 $D$ 步（正在执行的第 $k-D$ 步与队列中已派发的 $k-D+1 \dots k-1$ 共 $D-1$ 步）。设第 $k$ 批在 worker 队列中的排队等待时间为 $T_{queue}$，则主进程阻塞时长为：
-  $$\Delta_{\text{steady}} \approx \max\Big(0,\; T_{queue} + T_{slow} - D \cdot T_{step}\Big)$$
-  若按图 11 的稳态松弛近似（将慢批相对常规批的额外耗时记为 $T_{slow} - T_w$，缓冲区其余 $D-1$ 个已就绪批次提供 $(D-1)\cdot T_{step}$ 的掩盖窗口），则简化为 $\Delta \approx \max\big(0,\; T_{slow} - (T_w + (D-1)\cdot T_{step})\big)$。
-- **冷启动情形**：若慢批次出现在 epoch 初始预热窗口内的第 $k$ 个位置（$0 \le k < D$，例如图 13 中的 $B_1$），排在其前的仅有 $k$ 个批次，后续已完成的批次 $k+1 \dots D-1$ 只能暂存于 `_task_info` 而无法提前交付 GPU，此时掩盖窗口仅为 $k \cdot T_{step}$。
+
+**稳态情形**：当第 $k$ 批在交付第 $k-D$ 批时被派发，流水线中排在第 $k$ 批之前的待执行步骤共计 $D$ 步（正在执行的第 $k-D$ 步与队列中已派发的 $k-D+1 \dots k-1$ 共 $D-1$ 步）。设第 $k$ 批在 worker 队列中的排队等待时间为 $T_{queue}$，则主进程阻塞时长为：
+
+$$
+\Delta_{\mathrm{steady}} \approx \max\Big(0,\; T_{\mathrm{queue}} + T_{\mathrm{slow}} - D \cdot T_{\mathrm{step}}\Big)
+$$
+
+若按图 11 的稳态松弛近似（将慢批相对常规批的额外耗时记为 $T_{\mathrm{slow}} - T_w$，缓冲区其余 $D-1$ 个已就绪批次提供 $(D-1)\cdot T_{\mathrm{step}}$ 的掩盖窗口），则简化为 $\Delta \approx \max\big(0,\; T_{\mathrm{slow}} - (T_w + (D-1)\cdot T_{\mathrm{step}})\big)$。
+
+**冷启动情形**：若慢批次出现在 epoch 初始预热窗口内的第 $k$ 个位置（$0 \le k < D$，例如图 13 中的 $B_1$），排在其前的仅有 $k$ 个批次，后续已完成的批次 $k+1 \dots D-1$ 只能暂存于 `_task_info` 而无法提前交付 GPU，此时掩盖窗口仅为 $k \cdot T_{\mathrm{step}}$。
 
 由此可见，增大 $D$ 仅能通过扩大缓冲窗口推迟阻塞发生时刻，代价是更多已完成 batch 驻留内存；根本治理手段是**均衡单批次处理时间**（如按序列长度/分辨率分桶采样、离线预处理耗时算子），或在允许非确定性的场景下评估 `in_order=False`。
 
