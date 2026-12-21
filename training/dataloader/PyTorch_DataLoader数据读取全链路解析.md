@@ -120,7 +120,7 @@ def __iter__(self) -> _BaseDataLoaderIter:
 
 两个需要区分的工程细节：
 - **`shuffle=True` 的随机性机制**：`RandomSampler` 实例在 `DataLoader.__init__` 中只创建一次；每个 epoch 开始时，`_BaseDataLoaderIter._reset()` 重新调用 `iter(self._index_sampler)` 触发 `RandomSampler.__iter__()`（`sampler.py:161-183`），由 `torch.randperm(n, generator=generator)` 生成新的随机排列。`prefetch_factor` 仅控制提前派发深度，不改变采样顺序。
-- **惰性消费与预取窗口的边界**：`_next_index()` 每次仅从 `self._sampler_iter` 拉取一个批次（`dataloader.py:717-718`），不会在 epoch 开头物化全量批次列表。需注意在 `num_workers > 0` 模式下，由于预取机制会提前派发最多 $D = \text{prefetch\_factor} \times \text{num\_workers}$ 个在途批次，若训练循环中途 `break`，最多会产生不超过 $D$ 个批次的额外索引消费与后台读取。
+- **惰性消费与预取窗口的边界**：`_next_index()` 每次仅从 `self._sampler_iter` 拉取一个批次（`dataloader.py:717-718`），不会在 epoch 开头物化全量批次列表。需注意在 `num_workers > 0` 模式下，由于预取机制会提前派发最多 $D = P \times W$（即 `prefetch_factor × num_workers`）个在途批次，若训练循环中途 `break`，最多会产生不超过 $D$ 个批次的额外索引消费与后台读取。
 
 #### 分布式训练实践：Megatron 的合并式 `batch_sampler`
 
@@ -379,11 +379,11 @@ DataLoader 多进程异步的核心是通过队列将“生产”与“消费”
 
 ![预取模型：三个状态量、在途任务数曲线与 _task_info 两态机](./assets/fig09-watermark.png)
 
-*图 10：预取机制的核心状态机。左栏列出三个计数器与预取窗口深度 $D = \text{prefetch\_factor} \times \text{num\_workers}$；中栏展示预热爬坡、稳态恒定与采样耗尽收尾三个阶段；右栏展示 `_task_info[idx]` 的两态转换与 `in_order` 开关对应的交付分支。*
+*图 10：预取机制的核心状态机。左栏列出三个计数器与预取窗口深度 $D = P \times W$（`prefetch_factor × num_workers`）；中栏展示预热爬坡、稳态恒定与采样耗尽收尾三个阶段；右栏展示 `_task_info[idx]` 的两态转换与 `in_order` 开关对应的交付分支。*
 
 ### 4.1 预热阶段：初始化填充预取窗口
 
-在 `_MultiProcessingDataLoaderIter._reset()` 末尾，主进程一次性派发 $D = \text{prefetch\_factor} \times \text{num\_workers}$ 个任务（`dataloader.py:1314-1316`）：
+在 `_MultiProcessingDataLoaderIter._reset()` 末尾，主进程一次性派发 $D = P \times W$（`prefetch_factor × num_workers`）个任务（`dataloader.py:1314-1316`）：
 
 ```python
 # prime the prefetch loop
@@ -393,7 +393,7 @@ for _ in range(self._prefetch_factor * self._num_workers):
 
 这就是 `prefetch_factor` 的完整实现语义：它不创建额外预取线程，而是**设定未交付窗口上限 $D$ 并在迭代启动时预填充任务队列**。参数约束方面（`dataloader.py:290-298, 1149-1152`）：
 - `num_workers == 0` 时禁止指定 `prefetch_factor`（必须为 `None`）；
-- `num_workers > 0` 时默认 `prefetch_factor = 2`（即总窗口 $2 \times \text{num\_workers}$），且在 `_MultiProcessingDataLoaderIter.__init__` 中强制断言 `self._prefetch_factor > 0`（因此实际有效值须为正整数 $\ge 1$）。
+- `num_workers > 0` 时默认 `prefetch_factor = 2`（即总窗口 $2W$），且在 `_MultiProcessingDataLoaderIter.__init__` 中强制断言 `self._prefetch_factor > 0`（因此实际有效值须为正整数 $\ge 1$）。
 
 ### 4.2 稳态阶段：消费一笔，回填一笔与真实不变式
 
@@ -410,7 +410,7 @@ def _process_data(self, data, worker_idx):
 
 源码核验需要澄清一个常被忽略的**稳态不变式细节**：
 - 稳态下（采样器未耗尽前）**恒等于 $D$ 的是未交付总批数 `len(self._task_info)`**，即：
-  $$\underbrace{\text{\_tasks\_outstanding}}_{\text{在途未取回（len == 1）}} + \underbrace{N_{\text{buffered}}}_{\text{主进程乱序暂存（len == 2）}} = D$$
+  $$\underbrace{N_{\mathrm{outstanding}}}_{\text{在途未取回（len == 1）}} + \underbrace{N_{\mathrm{buffered}}}_{\text{主进程乱序暂存（len == 2）}} = D$$
 - 当所有批次按序到达（或 `in_order=False`）时，$N_{\text{buffered}} = 0$，`_tasks_outstanding` 稳定维持在 $D$；
 - 当 `in_order=True` 且发生乱序到达时，先到达的后续批次会在 `_next_data` 中使 `_tasks_outstanding` 递减 1 并转存入 `_task_info[idx] = (worker_id, data)`，**此时不会调用 `_process_data` 和 `_try_put_index()`**。因此，在严重队头阻塞期间，其余 $D-1$ 个批次全部完成并积压在 `_task_info` 中，`_tasks_outstanding` 会一路降至 **1**（仅剩慢批次在途），不仅主进程阻塞，**其余 $W-1$ 个空闲 worker 也会因无法获得新任务派发而一并停转**，直至慢批次到达并连续弹出缓存批次时才重新回填。
 
@@ -449,13 +449,13 @@ else:
 
 ### 4.5 稳态掩盖条件：吞吐不等式与三段瓶颈
 
-记 $T_w$ 为单个 worker 生产一个 batch 的平均耗时（读盘 + 解码 + collate），$W = \text{num\_workers}$，$T_{pin}$ 为旁路线程单批次锁页拷贝耗时，$T_{H2D}$ 为 DMA 传输耗时，$T_{step}$ 为训练侧单步计算时间，$D = \text{prefetch\_factor} \times W$ 为缓冲深度。
+记 $T_w$ 为单个 worker 生产一个 batch 的平均耗时（读盘 + 解码 + collate），$W$ 为 worker 进程数（`num_workers`），$P$ 为预取因子（`prefetch_factor`），$T_{\mathrm{pin}}$ 为旁路线程单批次锁页拷贝耗时，$T_{\mathrm{H2D}}$ 为 DMA 传输耗时，$T_{\mathrm{step}}$ 为训练侧单步计算时间，$D = P \times W$ 为缓冲深度。
 
 稳态下数据供给不进入关键路径，需要同时满足**并行生产速率、串行锁页速率与搬运速率**三重约束：
 
-$$\frac{W}{T_w} \ge \frac{1}{T_{step}} \quad\Longleftrightarrow\quad T_{step} \ge \frac{T_w}{W}$$
+$$\frac{W}{T_w} \ge \frac{1}{T_{\mathrm{step}}} \quad\Longleftrightarrow\quad T_{\mathrm{step}} \ge \frac{T_w}{W}$$
 
-$$\text{且（启用 pin\_memory 时）}\quad T_{pin} \le T_{step} \qquad \text{（启用独立流重叠时）}\quad T_{H2D} \le T_{step}$$
+$$\text{且启用锁页内存时}\quad T_{\mathrm{pin}} \le T_{\mathrm{step}} \qquad \text{启用独立流重叠时}\quad T_{\mathrm{H2D}} \le T_{\mathrm{step}}$$
 
 两条核心结论：
 1. **缓冲深度 $D$ 不提升稳态吞吐，仅吸收短期抖动**：稳态吞吐由 $W / T_w$、$1 / T_{pin}$ 与 $1 / T_{step}$ 决定；盲目调大 `prefetch_factor` 只会线性增加 `/dev/shm` 与主机内存占用（以及打开文件描述符数），无法解决生产速率不足的根本瓶颈。
