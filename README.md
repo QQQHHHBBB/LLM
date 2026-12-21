@@ -26,7 +26,7 @@ LLM/
 | --- | --- | --- |
 | [PyTorch DataLoader 数据读取全链路解析](./training/dataloader/PyTorch_DataLoader数据读取全链路解析.md) | 索引分发（Sampler / BatchSampler / Megatron 分布式采样）、Worker 解耦与共享内存零拷贝边界、预取在途任务模型与队头阻塞量化、Pin Memory 旁路线程与 CUDA 独立流重叠编排、`IterableDataset` 分片收尾与源码索引 | 已完成 |
 | [语音训练数据负载均衡优化方案](./training/data_load_balancing/语音训练数据负载均衡优化方案.md) | 音文双维长度异构下的 Encoder/Decoder Padding 与 DP 慢卡成因、双键排序（`audio_len ↑, token_len ↑`）机制、全量分组 Shuffle 与最终落地的 **GBS 内双键排序**（单步梯度等价、Loss/GradNorm 稳定、兼顾随机性与性能）及分布式 `BatchSampler` 参考实现 | 已完成 |
-| [MoE 与专家并行（EP）：架构原理、十一步执行全流程与系统优化](./training/moe_ep/MoE与专家并行EP原理与优化.md) | 稀疏激活与动态 Top-K 路由、负载均衡损失、671B 显存约束与 AlltoAll 原语、固定算例（`T=5/E=8/K=2/EP=4`）十一步算子推演（Permute/Grouped GEMM/Unpermute），以及 DeepEP（GPU 同步与 RDMA+NVLink 分层传输）与昇腾 CANN MegaMoE（MC² 通算融合） | 已完成 |
+| [MoE 与专家并行（EP）：架构原理、十一步执行全流程与系统优化](./training/moe_ep/MoE与专家并行EP原理与优化.md) | 稀疏激活与动态 Top-K 路由、负载均衡损失、671B 显存约束与 AlltoAll 原语、固定算例（`T=5/E=8/K=2/EP=4`）十一步算子推演（Permute/Grouped GEMM/Unpermute），以及 MegaMoE（`hyper-multicore`）RATR 专家优先通信、专家级事件依赖与 compact 四专家通算重叠流水 | 已完成 |
 
 ### 3. 推理 (`inference/`)
 

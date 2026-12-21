@@ -1,8 +1,8 @@
 # MoE 与专家并行（EP）：架构原理、十一步执行全流程与系统优化
 
-> 本文基于分布式训练专题课件《MoE 与专家并行（EP）》（Megatron-LM 系列）整理，系统梳理 **MoE 稀疏激活与路由均衡机制**、**专家并行（EP）的显存约束与十一步端到端执行算子链路**（配合固定算例 $T=5, E=8, K=2, N_{\mathrm{ep}}=4$ 全程推演），以及工业界两大代表性系统优化方案：**DeepEP**（GPU 同步与分层通信）与 **昇腾 CANN MegaMoE**（MC² 整层通算融合）。
+> 本文基于分布式训练专题课件《MoE 与专家并行（EP）》（Megatron-LM 系列）及 `mindspore-ai/hyper-multicore` 前向源码（commit `797e8bdbb9fb`）整理，系统梳理 **MoE 稀疏激活与路由均衡机制**、**专家并行（EP）的显存约束与十一步端到端执行算子链路**（配合固定算例 $T=5, E=8, K=2, N_{\mathrm{ep}}=4$ 全程推演），以及工业界 EP 系统级通算重叠方案：**MegaMoE 的 RATR 通信调度、专家级事件依赖与 compact 四专家流水**。
 >
-> 关键词：`MoE` · `专家并行 (EP)` · `Top-K 路由` · `负载均衡损失` · `AlltoAll` · `Permute / Unpermute` · `Grouped GEMM` · `DeepEP` · `NVSHMEM` · `昇腾 MegaMoE`
+> 关键词：`MoE` · `专家并行 (EP)` · `Top-K 路由` · `负载均衡损失` · `AlltoAll` · `Permute / Unpermute` · `Grouped GEMM` · `MegaMoE` · `RATR` · `compact 四专家流水`
 
 ---
 
@@ -24,10 +24,11 @@
   - [3.2 步骤 6–7：Permute 1 打包与 AlltoAll Dispatch](#32-步骤-67permute-1-打包与-alltoall-dispatch)
   - [3.3 步骤 8–9：Permute 2 本地分组与 Grouped GEMM](#33-步骤-89permute-2-本地分组与-grouped-gemm)
   - [3.4 步骤 10–11：Unpermute 2、AlltoAll Combine 与 Top-K 聚合](#34-步骤-1011unpermute-2alltoall-combine-与-top-k-聚合)
-- [四、工业界 EP 系统级优化](#四工业界-ep-系统级优化)
-  - [4.1 DeepEP 优化（一）：GPU 侧异步同步与 Dispatch 融合](#41-deepep-优化一gpu-侧异步同步与-dispatch-融合)
-  - [4.2 DeepEP 优化（二）：RDMA 跨节点直达与 NVLink 节点内分层传输](#42-deepep-优化二rdma-跨节点直达与-nvlink-节点内分层传输)
-  - [4.3 昇腾 CANN MegaMoE：整层通算融合算子（MC²）](#43-昇腾-cann-megamoe整层通算融合算子mc²)
+- [四、工业界 EP 系统级优化：MegaMoE 通信计算重叠与 compact 四专家流水](#四工业界-ep-系统级优化megamoe-通信计算重叠与-compact-四专家流水)
+  - [4.1 Dispatch / Combine 调度：RATR 专家优先与 Rank 轮转](#41-dispatch--combine-调度ratr-专家优先与-rank-轮转)
+  - [4.2 专家编排：基础队列、compact 逐专家流水与 Vector 就绪选择](#42-专家编排基础队列compact-逐专家流水与-vector-就绪选择)
+  - [4.3 专家级事件依赖与重叠边界](#43-专家级事件依赖与重叠边界)
+  - [4.4 MegaMoE compact 四专家流水时序](#44-megamoe-compact-四专家流水时序)
 - [五、核心术语与全链路口径速查](#五核心术语与全链路口径速查)
 
 ---
@@ -250,46 +251,66 @@ $$L_{\mathrm{balance}} = \alpha \cdot E \cdot \sum_{i=1}^{E} f_i \cdot P_i$$
 
 ---
 
-## 四、工业界 EP 系统级优化
+## 四、工业界 EP 系统级优化：MegaMoE 通信计算重叠与 compact 四专家流水
 
-标准 Megatron-LM 十一算子流水线在超大规模集群与低时延推理下暴露出三类典型系统瓶颈：常规 `All2AllV` 的 CPU 隐式同步气泡、跨节点全对全 RDMA 流量放大与拥塞、以及通信与计算之间多次独立 Kernel 启动与 HBM 中间张量落盘。工业界代表性方案 **DeepEP** 与 **昇腾 CANN MegaMoE** 分别从通信库内核重构与整层算子融合两个方向突破上述瓶颈。
+标准 EP 十一算子流水线将全专家的 Dispatch、计算与 Combine 串行推进，通信延迟直接暴露于关键路径。以 `mindspore-ai/hyper-multicore`（源码基线 commit `797e8bdbb9fb`）中的 **MegaMoE** 为代表，工业界通过**专家优先通信（RATR）**、**按专家触发的完成事件依赖**以及 **AIC（Cube）/ AIV（Vector）异构核并行**实现通信与计算重叠；其 **compact 逐专家流水**路径进一步将 `GMM1` 与 `GMM2` 跨专家交错编排，使早期专家结果提前进入回传阶段。
 
-### 4.1 DeepEP 优化（一）：GPU 侧异步同步与 Dispatch 融合
+### 4.1 Dispatch / Combine 调度：RATR 专家优先与 Rank 轮转
 
-常规 NCCL `All2AllV` 在发起主数据传输前，需要 CPU 侧收集并交互各 Rank 的变长元数据（`splits`）以分配接收缓冲，引入显式或隐式的 CPU–GPU 同步点，在每一层 MoE 前制造固定流水气泡。
+**RATR（Rank-Aware Tile Reorder）** 在 `scheduler/scheduler.py:39–53` 中对 Dispatch 与 Combine 两段通信队列执行分层重排，排序键为三元组：
 
-DeepEP（Normal 模式内核）通过三项核心设计消除主机侧同步与冗余重排：
-1. **基于 Layout 与前缀和偏移精确预分配 Buffer**：通过 `get_dispatch_layout` 提前计算各 Rank 与各 Expert 的 Token 分布并结合前缀和偏移确定写入位置，接收端据此精确预分配 NVLink Buffer 与 RDMA Buffer，避免运行时反复动态协商；
-2. **Dispatch 深度融合替代多步独立 Kernel**：将传统流程中的步骤 5（计数随数据携带，消除独立元数据 `all-gather`）、步骤 6（`Permute 1` 直接接收 `topk_idx` 无需预排序）与步骤 8（`Permute 2` 全程 GPU 内完成无主机同步）深度融合进 Dispatch 过程，同步减少 Kernel 启动次数与中间显存占用；
-3. **NVSHMEM 单边通信缩短同步路径**：元数据同步直接通过 NVSHMEM 的 RDMA Put 与原子操作（AMO）信号完成，GPU 直接读写远端对称内存，完全绕过 CPU 轮询与内核协议栈。
+$$(\text{本地专家}\; e,\;\; \text{组内通信描述符序号}\; t,\;\; \text{轮转位置}\; k), \qquad \mathrm{peer} = (k + r_{\mathrm{id}}) \bmod N_{\mathrm{ep}}$$
 
-![DeepEP Normal Kernel Dispatch 数据流与 GPU 同步机制](./assets/18-DeepEP-normal.png)
+- **外层专家优先（Expert-Major）**：push 模式下，各源 Rank 优先发送每个目标 Rank 的本地专家 0 所需 Token，随后依次推进专家 1、2、3（此处“专家 0”指各卡本地编号而非全局专家 0），从而尽早凑齐早期专家的全部输入以触发计算；
+- **内层 Rank 轮转**：将不同源 Rank 对目标 Peer 的访问起点错开（以 $N_{\mathrm{ep}}=4$ 为例，Rank 0 按 `0→1→2→3`、Rank 1 按 `1→2→3→0`、Rank 2 按 `2→3→0→1`、Rank 3 按 `3→0→1→2` 轮转），缓解多源同时涌向同一目标节点的链路竞争；
+- **通信切分语义与层级界定**：源码中将组内通信描述符序号命名为 `tile`（对应通信调度索引而非 GMM 内部矩阵分块）。在普通通信路径中，每个 `peer–expert` 组按固定 Token 行数（`dispatch_split` / `combine_split`）切分；在 **compact PUT** 路径中，`t` 对应组内逻辑通信 lane，按运行时实际有效行数 $M$ 与 lane 数 $L$ 划分连续行区间（名义每段 $\lceil M / L \rceil$ 行，尾段截断或为空，lane 不与物理 AIV 一一绑定）。
 
-*图 18：DeepEP Normal Kernel 的 Dispatch/Compute/Combine 流水线（图源：DeepEP GitHub `figures/normal.png`）。通过提前 Notify 布局与复用 Layout 信息，显著压缩 CPU 同步等待与 Buffer 分配气泡。*
+> **机制边界**：RATR 约束的是通信描述符优先级，不设立“专家 0 全部发送完毕才允许专家 1 启动”的全局屏障；多 AIV 并发执行下，不同专家的通信窗口可以重叠，且空传输描述符同样发布完成 credit。
 
-### 4.2 DeepEP 优化（二）：RDMA 跨节点直达与 NVLink 节点内分层传输
+### 4.2 专家编排：基础队列、compact 逐专家流水与 Vector 就绪选择
 
-在多机集群中，朴素全对全直达（All-to-All Direct）要求每张卡与所有远端节点上的全部 GPU 建立 RDMA 队列对（QP），连接数按 $O(W^2)$ 膨胀，跨 Rail 流量交织极易引发 NIC 资源耗尽与交换机拥塞；且当同一 Token 命中同一远端节点上的多个专家时，会在跨机链路上重复传输多份相同数据。
+前向数据依赖 DAG 固定为 `Dispatch → GMM1 (up_proj) → SwiGLU → GMM2 (down_proj) → Combine`，运行队列决定跨专家的调度次序（`schedule_policy.py:120–131`、`plan.py:177–221`）。记 `U = GMM1`、`D = GMM2`，以单卡 4 个本地专家为例，不同调度路径的 Cube 队列对比如下：
 
-DeepEP Normal 模式显式区分 **RDMA 跨节点域** 与 **NVLink 节点内域**，实施两段式分层传输：
-1. **跨节点 RDMA Rail 直达与去重**：源卡经本卡 NIC 仅向对端节点的**同编号卡**发起 GPUDirect RDMA 写入（零主机内存拷贝，实测吞吐约 `43 GB/s/卡`）。发往同一远端节点多个专家的同一 Token 仅跨机传输一份，节点对间 8 条流各沿所属 Rail 独立并行、互不交织；
-2. **节点内高带宽 NVLink 最后一跳转发**：对端同编号中转卡依据随行位掩码通过带宽约为 RDMA 3 倍的机内 NVLink 将 Token 复制分发至目标卡（纯内存拷贝、无需重排）；Combine 阶段则按对称逆路径执行——**先节点内 NVLink 局部聚合，再跨节点 RDMA 回传**。
+| 调度路径 | 启用条件 | 四专家 Cube 队列 |
+| --- | --- | --- |
+| **基础逐专家队列** | `compact` 未启用，且 `batch_experts = False` | `U0 → U1 → U2 → U3 → D0 → D1 → D2 → D3` |
+| **compact 逐专家流水** | push 模式、`intermediate_size < 2048`、`compact_graph` 成功且 `batch_experts = False` | `U0 → U1 → D0 → U2 → D1 → U3 → D2 → D3` |
+| **专家批处理** | 内部 `batch_experts` 策略启用 | 按阶段合并专家任务，不采用上述逐专家交错 |
 
-![DeepEP 分层传输：RDMA 跨节点直达与 NVLink 节点内转发](./assets/19-DeepEP分层传输.png)
+compact 路径的核心收益在于 **Cube 与 Vector 的双向交错**：
+1. **Cube 侧交错（提前 `D0`）**：每追加 `U_e` 后立即追加前一专家的 `D_{e-1}`，将 `D0` 从全部 `GMM1` 之后提前至 `U1` 之后，显著缩短早期专家的结果驻留时间，为提前回传创造前置条件；
+2. **Vector 侧交错队列**：记 `P = Dispatch`、`A = SwiGLU`、`C = Combine`，四专家 Vector 静态编排序列为：
+   ```text
+   P0 → P1 → A0 → P2 → A1 → C0 → P3 → A2 → C1 → A3 → C2 → C3
+   ```
+   （保留各专家内部 RATR 通信顺序，并将通信与激活按专家交错排布）；
+3. **Vector 就绪选择（`vector_ready_queue`）**：compact 将通信与激活任务收敛为持久 lane 以减少描述符开销，并配套启用就绪队列——每个 AIV worker 在分配给自身的子队列内向前扫描最多 256 个槽位，跳过依赖尚未就绪的任务优先执行已就绪任务（不执行跨 worker 工作窃取，也不支持抢占）；Cube 核仍按固定步长顺序推进并等待依赖。
 
-*图 19：DeepEP 两段式分层传输架构示意（以节点 A 的 GPU 0 向节点 B 的 GPU 2 发送 Token 为例）。跨机 RDMA 去重并沿 Rail 直达，机内分发交由高带宽 NVLink 承担。*
+### 4.3 专家级事件依赖与重叠边界
 
-### 4.3 昇腾 CANN MegaMoE：整层通算融合算子（MC²）
+通信任务虽按行区间切分，但**跨阶段流水以“专家（Expert）”为单位触发**——单个通信分片到达不会直接启动该专家的 `GMM1`，只有当前专家来自全部源 Rank 的 Dispatch 描述符均完成、事件计数达到阈值后，下游消费者才具备执行条件：
 
-针对通信算子与计算算子割裂导致的多次 HBM 往返读写与同步等待，昇腾 CANN `ops-transformer` 提供了 MC²（Matmul-Communication Fusion）整层通算融合算子 **`mc2/mega_moe`**：
+$$\mathrm{Dispatch}(e) \longrightarrow \mathrm{GMM1}(e) \longrightarrow \mathrm{SwiGLU}(e) \longrightarrow \mathrm{GMM2}(e) \longrightarrow \mathrm{Combine}(e)$$
 
-- **融合范围**：调用方在算子外部完成步骤 1–2（路由打分与 Top-$K$），将 `x`（BF16 Token 隐状态）、`topkIds`（INT32）、`topkWeights` 与专家权重 `weight1 / weight2` 一次性传入 `MegaMoE` 单个算子；
-- **片上闭环与细粒度掩盖**：将步骤 3–8（计数、打包、Dispatch、本地分组）、步骤 9（`Linear1 + SwiGLU + Linear2`）与步骤 10–11（还原、Combine、加权聚合）全部收敛至单个融合核内部，通过行映射 `row(i, k)` 与容量上限 `maxRecvTokenNum` 管理片上数据流，使中间张量不再落盘 HBM、不出算子边界，实现跨卡通信与专家计算的高效流水掩盖；
-- **算子输出**：直接返回与输入 `x` 同形状的最终隐状态 `y` 及各专家实收 Token 数 `expertTokenNums`。
+| 下游消费者 | 触发完成的专家级事件条件 |
+| --- | --- |
+| `GMM1(e)` | 专家 $e$ 来自全部 $N_{\mathrm{ep}}$ 个 Rank 的 Dispatch credit 齐备（阈值为 $N_{\mathrm{ep}} \times$ 单 peer–expert 组描述符数，含空传输描述符） |
+| `SwiGLU(e)` | 专家 $e$ 的 `GMM1` 全部 `num_cube_cores` 个 Cube 生产者任务完成 |
+| `GMM2(e)` | 专家 $e$ 的全部激活任务（普通路径为激活行块，compact 路径为激活 lane）完成 |
+| `Combine(e)` | 专家 $e$ 的 `GMM2` 完成即可独立启动回传，**无需等待所有专家的 `GMM2` 全部结束** |
 
-![昇腾 CANN MegaMoE 整层通算融合算子架构](./assets/20-昇腾MegaMoE通算融合.png)
+工程实现中的三项关键边界约束：
+- **显式内存序保障**：PUT 路径在数据传输完成并执行 Fence 后发布远端完成信号，GMM 与激活由运行时更新本地事件计数，确保消费者读取的均为已完成写入的数据；
+- **可重叠区间与资源竞争**：早期专家 `GMM1` 可与后续专家 `Dispatch` 重叠；当前专家 `SwiGLU` 可与其他专家 `GMM1/GMM2` 重叠；已完成专家的 `Combine` 可与后续专家 `GMM1/GMM2` 重叠。同一专家内部依赖链严格串行，且 AIV 上的通信与激活共享物理核与内存带宽，存在资源竞争；
+- **局部回传与完整输出边界**：此处 `Combine(e)` 指单专家计算结果的跨卡回传（结合 `D0` 提前、Vector 交错与 RATR 分散回传压力）；整体前向调用仍需等待终止同步，最终 Token 顺序恢复与 Top-$K$ 归并位于外围路径。
 
-*图 20：昇腾 CANN `mc2/mega_moe` 整层通算融合架构。步骤 3–11 的通信段与计算段完全收敛在单一融合算子内部完成掩盖执行。*
+### 4.4 MegaMoE compact 四专家流水时序
+
+下图展示单卡 4 个本地专家在 compact 路径下的典型重叠时序（采用 `Dispatch / GMM1 / SwiGLU / GMM2 / Combine = 1 / 4 / 2 / 4 / 1 ms` 的教学假设，用于展示依赖兼容的专家级重叠形态；每条色块代表专家级聚合阶段而非单个通信分片，时间轴省略启动、同步轮询与外围算子，不作为实测耗时依据）：
+
+![MegaMoE compact 四专家通信计算重叠流水图](./assets/18-MegaMoE-compact四专家流水.png)
+
+*图 18：MegaMoE compact 逐专家流水示意（基于 `mindspore-ai/hyper-multicore` 固定提交源码重绘，示意总长 34 ms）。图中清晰呈现三类异构并行重叠：AIV Dispatch 掩盖于早期专家 AIC GMM1 之下、AIV SwiGLU 与 AIC 矩阵乘并发、以及早期专家（专家 0 / 1 / 2）的 AIV Combine 在后续专家 GMM1/GMM2 执行期间提前启动并分散回传。*
 
 ---
 
