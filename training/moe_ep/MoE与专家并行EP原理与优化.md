@@ -25,10 +25,11 @@
   - [3.3 步骤 8–9：Permute 2 本地分组与 Grouped GEMM](#33-步骤-89permute-2-本地分组与-grouped-gemm)
   - [3.4 步骤 10–11：Unpermute 2、AlltoAll Combine 与 Top-K 聚合](#34-步骤-1011unpermute-2alltoall-combine-与-top-k-聚合)
 - [四、工业界 EP 系统级优化：MegaMoE 通信计算重叠与 compact 四专家流水](#四工业界-ep-系统级优化megamoe-通信计算重叠与-compact-四专家流水)
-  - [4.1 Dispatch / Combine 调度：RATR 专家优先与 Rank 轮转](#41-dispatch--combine-调度ratr-专家优先与-rank-轮转)
-  - [4.2 专家编排：基础队列、compact 逐专家流水与 Vector 就绪选择](#42-专家编排基础队列compact-逐专家流水与-vector-就绪选择)
-  - [4.3 专家级事件依赖与重叠边界](#43-专家级事件依赖与重叠边界)
-  - [4.4 MegaMoE compact 四专家流水时序](#44-megamoe-compact-四专家流水时序)
+  - [4.1 昇腾 AIC / AIV 异构架构、任务分工与掩盖机理](#41-昇腾-aic--aiv-异构架构任务分工与掩盖机理)
+  - [4.2 Dispatch / Combine 调度：RATR 专家优先与 Rank 轮转](#42-dispatch--combine-调度ratr-专家优先与-rank-轮转)
+  - [4.3 专家编排：基础队列、compact 逐专家流水与 Vector 就绪选择](#43-专家编排基础队列compact-逐专家流水与-vector-就绪选择)
+  - [4.4 专家级事件依赖与重叠边界](#44-专家级事件依赖与重叠边界)
+  - [4.5 MegaMoE compact 四专家流水时序](#45-megamoe-compact-四专家流水时序)
 - [五、核心术语与全链路口径速查](#五核心术语与全链路口径速查)
 
 ---
@@ -257,9 +258,46 @@ $$L_{\mathrm{balance}} = \alpha \cdot E \cdot \sum_{i=1}^{E} f_i \cdot P_i$$
 
 ## 四、工业界 EP 系统级优化：MegaMoE 通信计算重叠与 compact 四专家流水
 
-标准 EP 十一算子流水线将全专家的 Dispatch、计算与 Combine 串行推进，通信延迟直接暴露于关键路径。以 `mindspore-ai/hyper-multicore`（源码基线 commit `797e8bdbb9fb`）中的 **MegaMoE** 为代表，工业界通过**专家优先通信（RATR）**、**按专家触发的完成事件依赖**以及 **AIC（Cube）/ AIV（Vector）异构核并行**实现通信与计算重叠；其 **compact 逐专家流水**路径进一步将 `GMM1` 与 `GMM2` 跨专家交错编排，使早期专家结果提前进入回传阶段。
+标准 EP 十一算子流水线将全专家的 Dispatch、计算与 Combine 串行推进，通信延迟直接暴露于关键路径。以 `mindspore-ai/hyper-multicore`（源码基线 commit `797e8bdbb9fb`）中的 **MegaMoE** 为代表，工业界依托昇腾 **AIC（Cube）/ AIV（Vector）分离式异构架构**，结合**专家优先通信（RATR）**与**按专家触发的完成事件依赖**实现通信与计算深度重叠；其 **compact 逐专家流水**路径进一步将 `GMM1` 与 `GMM2` 跨专家交错编排，使早期专家结果提前进入回传阶段。
 
-### 4.1 Dispatch / Combine 调度：RATR 专家优先与 Rank 轮转
+### 4.1 昇腾 AIC / AIV 异构架构、任务分工与掩盖机理
+
+#### 1. AIC 与 AIV 硬件架构定位
+
+在昇腾 NPU（如 Atlas A2 / 910B 与 Atlas A3 / 910C，`arch22`）中，AI Core 采用 **Cube 核（AIC）与 Vector 核（AIV）物理分离** 的异构微架构，典型物理配比为 **1:2**（例如 910B3 每卡 `20 AIC / 40 AIV`，910B1/910C 单 Die 每卡 `24 AIC / 48 AIV`）：
+
+- **AIC（AI Cube Core，矩阵计算核）**：专精稠密矩阵乘累加（GEMM / MatMul），配备独立的片上矩阵缓存层级（L1 / L0A / L0B / L0C）与 FixPipe 写出通路，承担整卡绝大部分算力（FLOPs）；
+- **AIV（AI Vector Core，向量与数据搬运核）**：专精逐元素向量运算（激活函数、归一化、规约、张量重排）与片上 Unified Buffer（UB）读写，同时具备直接发起片外搬运与单边 SHMEM 跨卡通信（`put_mem_signal` / GET 及远端原子信号）的能力。
+
+两类核心拥有**各自独立的指令发射队列、片上存储资源与执行流水线**；在单持久融合核（Persistent Kernel）内，AIC worker 与 AIV worker 常驻并发，互不占用对方计算单元。
+
+#### 2. MegaMoE 各阶段的 AIC / AIV 分工
+
+MegaMoE 将前向五阶段精确拆分至对应的异构核心上执行：
+
+| 执行阶段 | 执行核类型 | 具体计算 / 通信职责 | 资源特征与异构占用 |
+| --- | :---: | --- | --- |
+| **Dispatch** | **AIV（向量 / 通信核）** | 按 RATR 通信描述符或 compact lane 发起跨卡单边 `PUT`（含 Fence 与远端完成信号）或 `GET`，搬移 Token 隐状态 | 通信带宽与 AIV 搬运受限，**零 AIC 占用** |
+| **GMM1 (`up_proj`)** | **AIC（矩阵核）** | 专家第一层升维矩阵乘（输入 `[M, H]` × 权重 `[H, 2I]` → `[M, 2I]`），每专家配置 `num_cube_cores` 个 Cube 任务 | 计算密集型（Cube 算力受限），**零 AIV 占用** |
+| **SwiGLU** | **AIV（向量核）** | 对 `GMM1` 输出执行逐元素门控激活，降维输出 `[M, I]` | HBM 访存带宽与 AIV 向量算力受限，**零 AIC 占用** |
+| **GMM2 (`down_proj`)** | **AIC（矩阵核）** | 专家第二层降维矩阵乘（输入 `[M, I]` × 权重 `[I, H]` → `[M, H]`） | 计算密集型（Cube 算力受限），**零 AIV 占用** |
+| **Combine** | **AIV（向量 / 通信核）** | 将本专家 `GMM2` 结果按源 Rank 跨卡回传并触发完成信号 | 通信带宽与 AIV 搬运受限，**零 AIC 占用** |
+
+#### 3. 通信与计算实现掩盖的四项核心条件
+
+传统逐算子独立发射模式下，执行通信或激活时整卡 AIC 完全闲置，执行矩阵乘时整卡 AIV 完全闲置。MegaMoE 得以将三类开销重叠掩盖，依赖硬件正交性与软件编排的四层协同：
+
+1. **物理单元正交并行（硬件前提）**：在同一持久核内同时运行 AIC worker 与 AIV worker，无需退出核函数或触发全核 `SyncAll`，为“AIC 算矩阵的同时 AIV 做通信与激活”提供物理并发通道；
+2. **去除全专家屏障，改为单专家级事件触发（依赖解耦）**：标准 EP 的 `AlltoAll` 构成全专家同步屏障，所有专家全部收齐数据后才能启动首个矩阵乘；MegaMoE 将同步粒度下沉至单专家完成事件，只要专家 0 的 Dispatch credit 率先齐备，AIC 立即启动 `GMM1(0)`，无需等待专家 1、2、3 的通信结束；
+3. **RATR 专家优先 + compact 双向交错（时序错峰）**：
+   - 若通信按 Peer 优先推进，各专家数据会在相近时刻才全部到齐，前期 AIC 仍将空等；RATR 将通信重排为**专家优先**，主动制造最早就绪专家以尽早填满 AIC 流水；
+   - compact 路径进一步在 Cube 侧将 `D0` 提前至 `U1` 之后，在 Vector 侧交错排布 `Dispatch / SwiGLU / Combine` 并辅以 `vector_ready_queue` 动态跳过未就绪槽位，形成**三重重叠**：后续专家 `Dispatch` 掩盖于早期专家 `GMM1`、当前专家 `SwiGLU` 掩盖于相邻专家 `GMM1/GMM2`、早期专家 `Combine` 掩盖于后续专家 `GMM1/GMM2`；
+4. **掩盖成立的客观边界**：
+   - **依赖约束**：同一专家内部仍严格串行，重叠完全来自**跨专家错峰**，要求单卡本地专家数 $E_{\mathrm{local}} \ge 2$；
+   - **AIV 内部资源共享**：`Dispatch`、`SwiGLU` 与 `Combine` 均运行于同一批 AIV 物理核并共享 HBM/通信通路，三者在 AIV 侧存在调度与带宽竞争，并非零开销并发；
+   - **计算窗口阈值**：当每专家 Token 数极少时，单个 `GMM` 计算耗时短于通信与固定事件同步开销，难以完全覆盖通信延迟；随着 Token 规模增大（大 M 场景），矩阵计算窗口扩张，异构重叠收益显著放大。
+
+### 4.2 Dispatch / Combine 调度：RATR 专家优先与 Rank 轮转
 
 **RATR（Rank-Aware Tile Reorder）** 在 `scheduler/scheduler.py:39–53` 中对 Dispatch 与 Combine 两段通信队列执行分层重排，排序键为三元组：
 
@@ -271,7 +309,7 @@ $$(\text{本地专家}\; e,\;\; \text{组内通信描述符序号}\; t,\;\; \tex
 
 > **机制边界**：RATR 约束的是通信描述符优先级，不设立“专家 0 全部发送完毕才允许专家 1 启动”的全局屏障；多 AIV 并发执行下，不同专家的通信窗口可以重叠，且空传输描述符同样发布完成 credit。
 
-### 4.2 专家编排：基础队列、compact 逐专家流水与 Vector 就绪选择
+### 4.3 专家编排：基础队列、compact 逐专家流水与 Vector 就绪选择
 
 前向数据依赖 DAG 固定为 `Dispatch → GMM1 (up_proj) → SwiGLU → GMM2 (down_proj) → Combine`，运行队列决定跨专家的调度次序（`schedule_policy.py:120–131`、`plan.py:177–221`）。记 `U = GMM1`、`D = GMM2`，以单卡 4 个本地专家为例，不同调度路径的 Cube 队列对比如下：
 
@@ -290,7 +328,7 @@ compact 路径的核心收益在于 **Cube 与 Vector 的双向交错**：
    （保留各专家内部 RATR 通信顺序，并将通信与激活按专家交错排布）；
 3. **Vector 就绪选择（`vector_ready_queue`）**：compact 将通信与激活任务收敛为持久 lane 以减少描述符开销，并配套启用就绪队列——每个 AIV worker 在分配给自身的子队列内向前扫描最多 256 个槽位，跳过依赖尚未就绪的任务优先执行已就绪任务（不执行跨 worker 工作窃取，也不支持抢占）；Cube 核仍按固定步长顺序推进并等待依赖。
 
-### 4.3 专家级事件依赖与重叠边界
+### 4.4 专家级事件依赖与重叠边界
 
 通信任务虽按行区间切分，但**跨阶段流水以“专家（Expert）”为单位触发**——单个通信分片到达不会直接启动该专家的 `GMM1`，只有当前专家来自全部源 Rank 的 Dispatch 描述符均完成、事件计数达到阈值后，下游消费者才具备执行条件：
 
@@ -308,7 +346,7 @@ $$\mathrm{Dispatch}(e) \longrightarrow \mathrm{GMM1}(e) \longrightarrow \mathrm{
 - **可重叠区间与资源竞争**：早期专家 `GMM1` 可与后续专家 `Dispatch` 重叠；当前专家 `SwiGLU` 可与其他专家 `GMM1/GMM2` 重叠；已完成专家的 `Combine` 可与后续专家 `GMM1/GMM2` 重叠。同一专家内部依赖链严格串行，且 AIV 上的通信与激活共享物理核与内存带宽，存在资源竞争；
 - **局部回传与完整输出边界**：此处 `Combine(e)` 指单专家计算结果的跨卡回传（结合 `D0` 提前、Vector 交错与 RATR 分散回传压力）；整体前向调用仍需等待终止同步，最终 Token 顺序恢复与 Top-K 归并位于外围路径。
 
-### 4.4 MegaMoE compact 四专家流水时序
+### 4.5 MegaMoE compact 四专家流水时序
 
 下图展示单卡 4 个本地专家在 compact 路径下的典型重叠时序（采用 `Dispatch / GMM1 / SwiGLU / GMM2 / Combine = 1 / 4 / 2 / 4 / 1 ms` 的教学假设，用于展示依赖兼容的专家级重叠形态；每条色块代表专家级聚合阶段而非单个通信分片，时间轴省略启动、同步轮询与外围算子，不作为实测耗时依据）：
 
