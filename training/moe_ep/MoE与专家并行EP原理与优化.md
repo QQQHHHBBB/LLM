@@ -86,7 +86,7 @@ $$s(x) = \mathrm{Softmax}(x W_g)$$
 
 ### 1.4 Top-K 路由与概率重归一化
 
-实际大规模 MoE 模型普遍采用 $K \ge 2$（如 Top-2、DeepSeek-V3 的 Top-8）以提升表达丰富度与梯度流通性。取 Top-$K$ 专家后，所选 $K$ 个专家的原始 Softmax 概率之和小于 $1$，需执行**局部重归一化**后再作为加权合并系数：
+实际大规模 MoE 模型普遍采用 $K \ge 2$（如 Top-2、DeepSeek-V3 的 Top-8）以提升表达丰富度与梯度流通性。取 Top-K 专家后，所选 $K$ 个专家的原始 Softmax 概率之和小于 $1$，需执行**局部重归一化**后再作为加权合并系数：
 
 $$\tilde{p}_k = \frac{p_k}{\sum_{j \in \mathrm{TopK}(x)} p_j}, \qquad y = \sum_{k \in \mathrm{TopK}(x)} \tilde{p}_k \cdot \mathrm{FFN}_k(x)$$
 
@@ -159,7 +159,7 @@ $$L_{\mathrm{balance}} = \alpha \cdot E \cdot \sum_{i=1}^{E} f_i \cdot P_i$$
 
 在 Megatron-LM 等主流分布式训练框架中，EP 的一次前向逻辑抽象为五步：
 
-1. **Route**：各卡独立对本地 Token 执行路由打分与 Top-$K$ 选择，产出索引与门控权重（纯本地）；
+1. **Route**：各卡独立对本地 Token 执行路由打分与 Top-K 选择，产出索引与门控权重（纯本地）；
 2. **Pack**：按目标 EP Rank 将 Token 副本重排至连续发送缓冲区并统计发送分段 `input_splits`（纯本地）；
 3. **AlltoAll Dispatch**：第一次跨卡通信，将 Token 发送至持有目标专家的设备；
 4. **Expert Compute**：各卡仅对本地持有的 $E_{\mathrm{local}}$ 个专家执行计算，通过 **Grouped GEMM** 单次完成多专家变长矩阵乘；
@@ -242,7 +242,11 @@ $$L_{\mathrm{balance}} = \alpha \cdot E \cdot \sum_{i=1}^{E} f_i \cdot P_i$$
 11. **步骤 11（`AlltoAll Combine` + `Unpermute 1` + Top-K 加权聚合）**：第二次跨卡通信将 10 条专家计算结果送回 `GPU 0` 后，按三步完成前向闭环：
     - **`Unpermute 1` 恢复 Token 顺序**：将 `[T×K, H]` 排列还原为按原始 Token 分组，使同一 Token 的 $K=2$ 条专家输出相邻存放；
     - **`scatter_add_` 加权聚合**：以步骤 2 计算并重归一化后的门控权重对每个 Token 的 $K$ 路输出执行加权求和：
-      $$y_0 = p_1 y_0^{(1)} + p_4 y_0^{(4)}, \quad y_1 = p_2 y_1^{(2)} + p_7 y_1^{(7)}, \quad y_2 = p_0 y_2^{(0)} + p_3 y_2^{(3)}, \quad y_3 = p_5 y_3^{(5)} + p_6 y_3^{(6)}, \quad y_4 = p_1 y_4^{(1)} + p_7 y_4^{(7)}$$
+
+      $$
+      y_0 = p_1 y_0^{(1)} + p_4 y_0^{(4)}, \quad y_1 = p_2 y_1^{(2)} + p_7 y_1^{(7)}, \quad y_2 = p_0 y_2^{(0)} + p_3 y_2^{(3)}, \quad y_3 = p_5 y_3^{(5)} + p_6 y_3^{(6)}, \quad y_4 = p_1 y_4^{(1)} + p_7 y_4^{(7)}
+      $$
+
     - **输出还原**：张量形状由 `[10, H]` 规约为 `[5, H]`（即 `[T, H]`），每条公式对应的专家编号与步骤 2 路由表严格一致，可直接作为工程实现的单元测试校验不变量。
 
 ![EP 执行流程步骤 11：Unpermute 1 与 Top-K 加权聚合](./assets/13-步骤11-TopK聚合.png)
@@ -294,7 +298,7 @@ $$\mathrm{Dispatch}(e) \longrightarrow \mathrm{GMM1}(e) \longrightarrow \mathrm{
 
 | 下游消费者 | 触发完成的专家级事件条件 |
 | --- | --- |
-| `GMM1(e)` | 专家 $e$ 来自全部 $N_{\mathrm{ep}}$ 个 Rank 的 Dispatch credit 齐备（阈值为 $N_{\mathrm{ep}} \times$ 单 peer–expert 组描述符数，含空传输描述符） |
+| `GMM1(e)` | 专家 $e$ 来自全部 $N_{\mathrm{ep}}$ 个 Rank 的 Dispatch credit 齐备（阈值为 $N_{\mathrm{ep}}$ 乘以单 peer–expert 组描述符数，含空传输描述符） |
 | `SwiGLU(e)` | 专家 $e$ 的 `GMM1` 全部 `num_cube_cores` 个 Cube 生产者任务完成 |
 | `GMM2(e)` | 专家 $e$ 的全部激活任务（普通路径为激活行块，compact 路径为激活 lane）完成 |
 | `Combine(e)` | 专家 $e$ 的 `GMM2` 完成即可独立启动回传，**无需等待所有专家的 `GMM2` 全部结束** |
@@ -302,7 +306,7 @@ $$\mathrm{Dispatch}(e) \longrightarrow \mathrm{GMM1}(e) \longrightarrow \mathrm{
 工程实现中的三项关键边界约束：
 - **显式内存序保障**：PUT 路径在数据传输完成并执行 Fence 后发布远端完成信号，GMM 与激活由运行时更新本地事件计数，确保消费者读取的均为已完成写入的数据；
 - **可重叠区间与资源竞争**：早期专家 `GMM1` 可与后续专家 `Dispatch` 重叠；当前专家 `SwiGLU` 可与其他专家 `GMM1/GMM2` 重叠；已完成专家的 `Combine` 可与后续专家 `GMM1/GMM2` 重叠。同一专家内部依赖链严格串行，且 AIV 上的通信与激活共享物理核与内存带宽，存在资源竞争；
-- **局部回传与完整输出边界**：此处 `Combine(e)` 指单专家计算结果的跨卡回传（结合 `D0` 提前、Vector 交错与 RATR 分散回传压力）；整体前向调用仍需等待终止同步，最终 Token 顺序恢复与 Top-$K$ 归并位于外围路径。
+- **局部回传与完整输出边界**：此处 `Combine(e)` 指单专家计算结果的跨卡回传（结合 `D0` 提前、Vector 交错与 RATR 分散回传压力）；整体前向调用仍需等待终止同步，最终 Token 顺序恢复与 Top-K 归并位于外围路径。
 
 ### 4.4 MegaMoE compact 四专家流水时序
 
@@ -324,4 +328,4 @@ $$\mathrm{Dispatch}(e) \longrightarrow \mathrm{GMM1}(e) \longrightarrow \mathrm{
 | `Permute 1` / `Permute 2` | `Permute 1` 位于 Dispatch 之前，按目标 Rank 打包至连续发送缓冲；`Permute 2` 位于 Dispatch 之后，按本地专家编号分组供计算使用 |
 | `Unpermute 2` / `Unpermute 1` | `Unpermute 2` 位于 Combine 之前，还原来源 Rank 发送顺序以对齐通信布局；`Unpermute 1` 位于 Combine 之后，恢复原始 Token 顺序供加权聚合 |
 | `tokens_per_expert` | `Permute 2` 的产物，表示本地各专家实际分得的 Token 数，作为 `Grouped GEMM` 的动态变长分段边界，各卡各步均动态变化 |
-| 路由权重与加权聚合 | Router 经 Softmax 取 Top-$K$ 后需执行局部重归一化，在 Combine 回收后通过 `scatter_add_` 对同一 Token 的 $K$ 路输出加权求和 |
+| 路由权重与加权聚合 | Router 经 Softmax 取 Top-K 后需执行局部重归一化，在 Combine 回收后通过 `scatter_add_` 对同一 Token 的 $K$ 路输出加权求和 |
