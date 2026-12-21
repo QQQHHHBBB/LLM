@@ -266,10 +266,23 @@ $$L_{\mathrm{balance}} = \alpha \cdot E \cdot \sum_{i=1}^{E} f_i \cdot P_i$$
 
 在昇腾 NPU（如 Atlas A2 / 910B 与 Atlas A3 / 910C，`arch22`）中，AI Core 采用 **Cube 核（AIC）与 Vector 核（AIV）物理分离** 的异构微架构，典型物理配比为 **1:2**（例如 910B3 每卡 `20 AIC / 40 AIV`，910B1/910C 单 Die 每卡 `24 AIC / 48 AIV`）：
 
-- **AIC（AI Cube Core，矩阵计算核）**：专精稠密矩阵乘累加（GEMM / MatMul），配备独立的片上矩阵缓存层级（L1 / L0A / L0B / L0C）与 FixPipe 写出通路，承担整卡绝大部分算力（FLOPs）；
-- **AIV（AI Vector Core，向量与数据搬运核）**：专精逐元素向量运算（激活函数、归一化、规约、张量重排）与片上 Unified Buffer（UB）读写，同时具备直接发起片外搬运与单边 SHMEM 跨卡通信（`put_mem_signal` / GET 及远端原子信号）的能力。
+- **AIC（AI Cube Core，矩阵计算核）**：专精稠密矩阵乘累加（GEMM / MatMul），内置独立 Scalar 控制单元、高吞吐 16×16×16 MAC 矩阵阵列（Cube 单元）、多级片上矩阵缓存（L1、L0A、L0B、L0C 累加器）、片上搬运引擎（MTE1 / MTE2）以及 FixPipe 写出通道（支持 L0C 写出时融合 FP32→BF16 类型转换与量化），典型片上数据流为：
 
-两类核心拥有**各自独立的指令发射队列、片上存储资源与执行流水线**；在单持久融合核（Persistent Kernel）内，AIC worker 与 AIV worker 常驻并发，互不占用对方计算单元。
+  $$
+  \mathrm{GM / L2} \xrightarrow{\mathrm{MTE2}} \mathrm{L1} \xrightarrow{\mathrm{MTE1}} \mathrm{L0A / L0B} \longrightarrow \mathrm{Cube} \longrightarrow \mathrm{L0C} \xrightarrow{\mathrm{FixPipe}} \mathrm{GM / L2}
+  $$
+
+- **AIV（AI Vector Core，向量与数据搬运核）**：专精逐元素向量运算（激活函数、归一化、规约、张量重排），内置独立 Scalar 控制单元、Vector 向量处理单元、片上高速统一缓冲区（UB，Unified Buffer）与 MTE2 / MTE3 搬运引擎，同时具备直接发起单边 SHMEM 跨卡通信（`put_mem_signal` / GET 及远端原子信号）的能力，典型数据流为：
+
+  $$
+  \mathrm{GM / L2} \xrightarrow{\mathrm{MTE2}} \mathrm{UB} \longleftrightarrow \mathrm{Vector} \xrightarrow{\mathrm{MTE3 / SHMEM}} \mathrm{GM / L2} \; (\text{或远端对称内存})
+  $$
+
+两类核心拥有**各自独立的 Scalar 控制器、指令发射队列、片上 SRAM（`L1/L0` 与 `UB`）及数据搬运引擎**；在单持久融合核（Persistent Kernel）内，AIC worker 与 AIV worker 常驻并发，通过共享 HBM / L2 Cache 交换中间张量，并通过跨核硬件事件与原子计数完成轻量同步，互不占用对方的计算单元。
+
+![昇腾达芬奇 AIC / AIV 分离微架构与 MegaMoE 异构并发映射](./assets/17b-昇腾AIC-AIV分离架构与MegaMoE分工.png)
+
+*图 18：昇腾达芬奇 AIC / AIV（1:2）分离式微架构与 MegaMoE 任务分工及并发掩盖路径。AIC 专注 `GMM1/GMM2` 稠密矩阵乘，AIV 专注 `Dispatch / SwiGLU / Combine`，二者在单持久核内通过跨核事件实现无全局屏障的异构流水重叠。*
 
 #### 2. MegaMoE 各阶段的 AIC / AIV 分工
 
@@ -352,7 +365,7 @@ $$\mathrm{Dispatch}(e) \longrightarrow \mathrm{GMM1}(e) \longrightarrow \mathrm{
 
 ![MegaMoE compact 四专家通信计算重叠流水图](./assets/18-MegaMoE-compact四专家流水.png)
 
-*图 18：MegaMoE compact 逐专家流水示意（基于 `mindspore-ai/hyper-multicore` 固定提交源码重绘，示意总长 34 ms）。图中清晰呈现三类异构并行重叠：AIV Dispatch 掩盖于早期专家 AIC GMM1 之下、AIV SwiGLU 与 AIC 矩阵乘并发、以及早期专家（专家 0 / 1 / 2）的 AIV Combine 在后续专家 GMM1/GMM2 执行期间提前启动并分散回传。*
+*图 19：MegaMoE compact 逐专家流水示意（基于 `mindspore-ai/hyper-multicore` 固定提交源码重绘，示意总长 34 ms）。图中清晰呈现三类异构并行重叠：AIV Dispatch 掩盖于早期专家 AIC GMM1 之下、AIV SwiGLU 与 AIC 矩阵乘并发、以及早期专家（专家 0 / 1 / 2）的 AIV Combine 在后续专家 GMM1/GMM2 执行期间提前启动并分散回传。*
 
 ---
 
