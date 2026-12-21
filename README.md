@@ -25,6 +25,7 @@ LLM/
 | 文档 | 核心主题 | 状态 |
 | --- | --- | --- |
 | [PyTorch DataLoader 数据读取全链路解析](./training/dataloader/PyTorch_DataLoader数据读取全链路解析.md) | 索引分发（Sampler / BatchSampler / Megatron 分布式采样）、Worker 解耦与共享内存零拷贝边界、预取在途任务模型与队头阻塞量化、Pin Memory 旁路线程与 CUDA 独立流重叠编排、`IterableDataset` 分片收尾与源码索引 | 已完成 |
+| [语音训练数据负载均衡优化方案](./training/data_load_balancing/语音训练数据负载均衡优化方案.md) | 音文双维长度异构下的 Encoder/Decoder Padding 与 DP 慢卡成因、双键排序（`audio_len ↑, token_len ↑`）机制、全量分组 Shuffle 与最终落地的 **GBS 内双键排序**（单步梯度等价、Loss/GradNorm 稳定、兼顾随机性与性能）及分布式 `BatchSampler` 参考实现 | 已完成 |
 
 ### 3. 推理 (`inference/`)
 
