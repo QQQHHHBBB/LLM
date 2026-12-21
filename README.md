@@ -22,7 +22,9 @@ LLM/
 
 ### 2. 训练 (`training/`)
 
-*持续更新中（分布式并行、长上下文训练、稳定性与优化器等）。*
+| 文档 | 核心主题 | 状态 |
+| --- | --- | --- |
+| [PyTorch DataLoader 数据读取全链路解析](./training/dataloader/PyTorch_DataLoader数据读取全链路解析.md) | 索引分发（Sampler / BatchSampler / Megatron 分布式采样）、Worker 解耦与共享内存零拷贝边界、预取在途任务模型与队头阻塞量化、Pin Memory 旁路线程与 CUDA 独立流重叠编排、`IterableDataset` 分片收尾与源码索引 | 已完成 |
 
 ### 3. 推理 (`inference/`)
 
